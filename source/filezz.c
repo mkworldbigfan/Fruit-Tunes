@@ -44,6 +44,52 @@ void apply_file_filter(void) {
     cachedNextIdx = -2;
 }
 
+//carpetazz!!
+static bool is_audio_file_name(const char* n) {
+    return has_extension(n, ".mp3") || has_extension(n, ".wav") ||
+           has_extension(n, ".flac") || has_extension(n, ".ogg") ||
+           has_extension(n, ".opus") || has_extension(n, ".m4a") ||
+           has_extension(n, ".aac");
+}
+
+static void join_dir_path(char* out, size_t outSz, const char* dir, const char* name) {
+    size_t n = strlen(dir);
+    if (n > 0 && dir[n - 1] == '/') snprintf(out, outSz, "%s%s", dir, name);
+    else snprintf(out, outSz, "%s/%s", dir, name);
+}
+
+static int compare_entry_names(const void* a, const void* b) {
+    return strcasecmp(((const FileEntry*)a)->name, ((const FileEntry*)b)->name);
+}
+
+//ok
+static void scan_directory(const char* path, bool wantDirs) {
+    DIR* dir = opendir(path);
+    if (!dir) return;
+
+    struct dirent* ent;
+    while (allFileCount < MAX_FILES && (ent = readdir(dir)) != NULL) {
+        const char* name = ent->d_name;
+        if (strcmp(name, ".") == 0 || strcmp(name, "..") == 0) continue;
+
+        bool isAudio = is_audio_file_name(name);
+        if (wantDirs) {
+            if (isAudio) continue;
+            char fullPath[1024];
+            join_dir_path(fullPath, sizeof(fullPath), path, name);
+            struct stat st;
+            if (stat(fullPath, &st) != 0 || !S_ISDIR(st.st_mode)) continue;
+        } else if (!isAudio) {
+            continue;
+        }
+
+        snprintf(allFileList[allFileCount].name, sizeof(allFileList[allFileCount].name), "%s", name);
+        allFileList[allFileCount].is_dir = wantDirs;
+        allFileCount++;
+    }
+    closedir(dir);
+}
+
 void load_directory(const char* path) {
     allFileCount = 0;
     fileCount = 0;
@@ -52,38 +98,31 @@ void load_directory(const char* path) {
     searchFilter[0] = '\0';
     for (int s = 0; s < 4; s++) slotSongIdx[s] = -1;
 
-    DIR* dir = opendir(path);
-    if (!dir) {
-        strcpy(currentDir, "sdmc:/");
-        dir = opendir("sdmc:/");
-        if (!dir) return;
-    }
+    if (path != currentDir) snprintf(currentDir, sizeof(currentDir), "%s", path);
 
+    DIR* probe = opendir(currentDir);
+    if (!probe) {
+        strcpy(currentDir, "sdmc:/");
+        probe = opendir(currentDir);
+        if (!probe) return;
+    }
+    closedir(probe);
+
+    int dirStart = 0;
     if (strcmp(currentDir, "sdmc:/") != 0 && strcmp(currentDir, "sdmc:") != 0) {
         strcpy(allFileList[allFileCount].name, "..");
         allFileList[allFileCount].is_dir = true;
         allFileCount++;
+        dirStart = 1;
     }
 
-    struct dirent* ent;
-    while ((ent = readdir(dir)) != NULL && allFileCount < MAX_FILES) {
-        if (strcmp(ent->d_name, ".") == 0 || strcmp(ent->d_name, "..") == 0) continue;
-
-        char fullPath[1024];
-        snprintf(fullPath, sizeof(fullPath), "%s/%s", currentDir, ent->d_name);
-        struct stat st;
-        bool isDir = (stat(fullPath, &st) == 0 && S_ISDIR(st.st_mode));
-
-        if (isDir || has_extension(ent->d_name, ".mp3") || has_extension(ent->d_name, ".wav") ||
-            has_extension(ent->d_name, ".flac") || has_extension(ent->d_name, ".ogg") ||
-            has_extension(ent->d_name, ".opus") || has_extension(ent->d_name, ".m4a") ||
-            has_extension(ent->d_name, ".aac")) {
-            snprintf(allFileList[allFileCount].name, sizeof(allFileList[allFileCount].name), "%s", ent->d_name);
-            allFileList[allFileCount].is_dir = isDir;
-            allFileCount++;
-        }
+    scan_directory(currentDir, true);   //load folders first
+    int dirEnd = allFileCount;
+    if (dirEnd - dirStart > 1) {
+        qsort(&allFileList[dirStart], (size_t)(dirEnd - dirStart), sizeof(FileEntry), compare_entry_names);
     }
-    closedir(dir);
+    scan_directory(currentDir, false);  //then the audios
+
     apply_file_filter();
 }
 
@@ -497,4 +536,3 @@ void play_track_by_index(int idx, TransitionDir dir) {
     snprintf(fp, sizeof(fp), "%s/%s", currentDir, fileList[selectedFile].name);
     start_playback(fp, fileList[selectedFile].name, dir);
 }
-

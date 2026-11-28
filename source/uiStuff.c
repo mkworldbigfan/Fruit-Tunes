@@ -14,6 +14,38 @@ static void draw_sprite_centered(int spriteIdx, float cx, float cy, float scaleX
     draw_sprite_centered_tinted(spriteIdx, cx, cy, scaleX, scaleY, NULL);
 }
 
+static bool list_row_is_active_track(int idx) {
+    if (!isPlaying || idx < 0 || idx >= fileCount || fileList[idx].is_dir) return false;
+    char rowPath[1024];
+    if (strcmp(currentDir, "sdmc:/") == 0) snprintf(rowPath, sizeof(rowPath), "sdmc:/%s", fileList[idx].name);
+    else snprintf(rowPath, sizeof(rowPath), "%s/%s", currentDir, fileList[idx].name);
+    return strcmp(currentTrackPath, rowPath) == 0;
+}
+
+static void draw_sprite_centered_z(int spriteIdx, float cx, float cy, float scaleX, float scaleY, float depth) {
+    C2D_Image img = C2D_SpriteSheetGetImage(spriteSheet, spriteIdx);
+    float w = (float)img.subtex->width * scaleX;
+    float h = (float)img.subtex->height * scaleY;
+    C2D_DrawImageAt(img, cx - (w * 0.5f), cy - (h * 0.5f), depth, NULL, scaleX, scaleY);
+}
+
+static void fit_text_to_width(const char* src, char* dst, size_t dstSize, float scale, float maxW) {
+    snprintf(dst, dstSize, "%s", src);
+    if (measure_custom_font(scale, dst) <= maxW) return;
+
+    int total = 0;
+    for (const char* p = src; *p; p++) if (((unsigned char)*p & 0xC0) != 0x80) total++;
+
+    int lo = 1, hi = total, best = 1;
+    while (lo <= hi) {
+        int mid = (lo + hi) / 2;
+        utf8_truncate_chars(src, dst, dstSize, mid);
+        if (measure_custom_font(scale, dst) <= maxW) { best = mid; lo = mid + 1; }
+        else hi = mid - 1;
+    }
+    utf8_truncate_chars(src, dst, dstSize, best);
+}
+
 static void draw_perspective_cover_sub(C3D_Tex* tex, const Tex3DS_SubTexture* subtex, float cx, float cy, float scale, float shearY, float rotAngle, float depth, u32 tintColor) {
     if (!tex || !subtex) return;
     C2D_Image cImg = { tex, subtex };
@@ -903,6 +935,18 @@ void render_bottom_screen(void) {
         draw_custom_font(10.0f, 18.0f, 0.40f, barBtnCol, bottomWaveThingyMode ? "R: Info" : "R: Bar");
 
     } else {
+        // i hate when the font thing kills backgroundd
+        for (int i = 0; i < CFG_LIST_VISIBLE_ROWS; i++) {
+            int idx = scrollOffset + i;
+            if (idx >= fileCount) break;
+            float barY = CFG_LIST_ROW_START_Y + (i * CFG_LIST_ROW_HEIGHT) - 8.0f;
+            if (idx == selectedFile) {
+                C2D_DrawRectSolid(CFG_LIST_BOX_X, barY, CFG_LIST_BAR_DEPTH, CFG_LIST_BOX_WIDTH, CFG_LIST_BOX_HEIGHT, C2D_Color32(0, 0, 0, CFG_LIST_SEL_ALPHA));
+            } else if (list_row_is_active_track(idx)) {
+                C2D_DrawRectSolid(CFG_LIST_BOX_X, barY, CFG_LIST_BAR_DEPTH - 0.01f, CFG_LIST_BOX_WIDTH, CFG_LIST_BOX_HEIGHT, C2D_Color32(60, 180, 140, 95));
+            }
+        }
+
         int folderIcon = (global10FpsFrame == 0) ? sprites_folder1_idx : sprites_folder2_idx;
         draw_sprite_centered(folderIcon, CFG_LIST_FOLDER_ICON_X, CFG_LIST_FOLDER_ICON_Y, 0.55f, 0.55f);
 
@@ -934,29 +978,34 @@ void render_bottom_screen(void) {
                 char rowPath[1024];
                 if (strcmp(currentDir, "sdmc:/") == 0) snprintf(rowPath, sizeof(rowPath), "sdmc:/%s", fileList[idx].name);
                 else snprintf(rowPath, sizeof(rowPath), "%s/%s", currentDir, fileList[idx].name);
-                bool isActiveTrack = (isPlaying && !fileList[idx].is_dir && strcmp(currentTrackPath, rowPath) == 0);
+                bool isDirRow = fileList[idx].is_dir;
+                bool isActiveTrack = (isPlaying && !isDirRow && strcmp(currentTrackPath, rowPath) == 0);
 
-                if (isActiveTrack && idx != selectedFile) {
-                    C2D_DrawRectSolid(CFG_LIST_BOX_X, rowY - 8.0f, 0.35f, CFG_LIST_BOX_WIDTH, CFG_LIST_BOX_HEIGHT, C2D_Color32(60, 180, 140, 95));
-                }
                 if (idx == selectedFile) {
-                    u32 selCol = isActiveTrack ? C2D_Color32(175, 240, 210, 200) : C2D_Color32(245, 230, 210, 185);
-                    C2D_DrawRectSolid(CFG_LIST_BOX_X, rowY - 8.0f, 0.4f, CFG_LIST_BOX_WIDTH, CFG_LIST_BOX_HEIGHT, selCol);
-                    draw_sprite_centered(cursorIcon, CFG_LIST_CURSOR_X, rowY + 6.0f, CFG_LIST_CURSOR_SCALE, CFG_LIST_CURSOR_SCALE);
+                    draw_sprite_centered_z(cursorIcon, CFG_LIST_CURSOR_X, rowY + 6.0f, CFG_LIST_CURSOR_SCALE, CFG_LIST_CURSOR_SCALE, CFG_LIST_ICON_DEPTH);
                 }
 
-                u32 col = fileList[idx].is_dir ? C2D_Color32(255, 220, 100, 255) :
-                          (isActiveTrack ? C2D_Color32(130, 255, 190, 255) : C2D_Color32(255, 255, 255, 255));
+                u32 col = (!isDirRow && isActiveTrack) ? C2D_Color32(130, 255, 190, 255) : C2D_Color32(255, 255, 255, 255);
                 char dispName[256];
-                if (fileList[idx].is_dir) snprintf(dispName, sizeof(dispName), "%s", fileList[idx].name);
+                if (isDirRow) snprintf(dispName, sizeof(dispName), "%s", fileList[idx].name);
                 else strip_extension_copy(fileList[idx].name, dispName, sizeof(dispName));
 
+                float textX = CFG_LIST_TEXT_X;
+                if (isDirRow) {
+                    C2D_Image fImg = C2D_SpriteSheetGetImage(spriteSheet, folderIcon);
+                    float fScale = CFG_LIST_ROW_ICON_H / (float)fImg.subtex->height;
+                    float fW = (float)fImg.subtex->width * fScale;
+                    draw_sprite_centered_z(folderIcon, CFG_LIST_TEXT_X + fW * 0.5f, rowY + CFG_LIST_ICON_Y_OFFSET, fScale, fScale, CFG_LIST_ICON_DEPTH);
+                    textX = CFG_LIST_TEXT_X + fW + CFG_LIST_ICON_GAP;
+                }
+                float textMaxW = (CFG_LIST_BOX_X + CFG_LIST_BOX_WIDTH - 6.0f) - textX;
+
                 if (idx == selectedFile) {
-                    draw_marquee_font(30.0f, rowY - 1.0f, CFG_LIST_BOX_WIDTH - 28.0f, CFG_LIST_TEXT_SCALE, col, dispName, uiElapsedTime);
+                    draw_marquee_font(textX, rowY + CFG_LIST_TEXT_Y_OFFSET - 1.0f, textMaxW, CFG_LIST_TEXT_SCALE, col, dispName, uiElapsedTime);
                 } else {
-                    char lineName[64];
-                    utf8_truncate_chars(dispName, lineName, sizeof(lineName), 20);
-                    draw_custom_font(30.0f, rowY, CFG_LIST_TEXT_SCALE, col, lineName);
+                    char lineName[256];
+                    fit_text_to_width(dispName, lineName, sizeof(lineName), CFG_LIST_TEXT_SCALE, textMaxW);
+                    draw_custom_font(textX, rowY + CFG_LIST_TEXT_Y_OFFSET, CFG_LIST_TEXT_SCALE, col, lineName);
                 }
             }
         }
@@ -1053,5 +1102,3 @@ void load_gustina_mod_slop(void) {
         }
     }
 }
-
-

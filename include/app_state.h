@@ -153,13 +153,21 @@
 #define CFG_LIST_VISIBLE_ROWS   6
 #define CFG_LIST_ROW_START_Y    44.0f
 #define CFG_LIST_ROW_HEIGHT     28.0f
-#define CFG_LIST_TEXT_SCALE     0.35f
+#define CFG_LIST_TEXT_SCALE     0.42f
 #define CFG_LIST_BOX_X          8.0f
 #define CFG_LIST_BOX_WIDTH      206.0f
 #define CFG_LIST_BOX_HEIGHT     24.0f
 #define CFG_LIST_CURSOR_X       16.0f
 #define CFG_LIST_CURSOR_SCALE   0.48f
 #define CFG_LIST_SCROLL_X       218.0f
+#define CFG_LIST_TEXT_X         30.0f
+#define CFG_LIST_TEXT_Y_OFFSET  -1.0f
+#define CFG_LIST_ROW_ICON_H     18.0f
+#define CFG_LIST_ICON_Y_OFFSET  4.0f
+#define CFG_LIST_ICON_GAP       5.0f
+#define CFG_LIST_SEL_ALPHA      150
+#define CFG_LIST_BAR_DEPTH      0.72f
+#define CFG_LIST_ICON_DEPTH     0.78f
 
 #define AUDIO_CHANNEL       0
 #define NUM_WAVE_BUFS       6
@@ -551,4 +559,4 @@ void render_bottom_screen(void);
 void open_3ds_keyboard_thingy(u64* lastTickPtr);
 void load_gustina_mod_slop(void);
 
-#endif // app state shii
+#endif
