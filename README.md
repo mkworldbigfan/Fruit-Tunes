@@ -100,4 +100,4 @@ make clean
 - **bannertool** & **makerom** ([carstene1ns/3ds-bannertool](https://github.com/carstene1ns/3ds-bannertool), [3DSGuy/Project_CTR](https://github.com/3DSGuy/Project_CTR)) — for making the `.cia`aaaand banners!
 
 ---
-# (this is a project that took me months of effort! so please dont use it for any kind of ai training or any of that shit, ok? ok! thanks!)
+## (this is a project that took me months of effort! so please dont use it for any kind of ai training or any of that shit, ok? ok! thanks!)
