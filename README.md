@@ -98,3 +98,6 @@ make clean
 - **devkitPro / libctru / citro2d / citro3d** ([devkitPro/libctru](https://github.com/devkitPro/libctru), [devkitPro/citro2d](https://github.com/devkitPro/citro2d), [devkitPro/citro3d](https://github.com/devkitPro/citro3d)) — 3DS homebrew magic annd rendering
 - **Tremor (`ivorbisfile`)**, **opusfile** & **libogg** ([xiph/tremor](https://github.com/xiph/tremor), [xiph/opusfile](https://github.com/xiph/opusfile), [xiph/ogg](https://github.com/xiph/ogg)) — OGG and Opus stuff,,,,
 - **bannertool** & **makerom** ([carstene1ns/3ds-bannertool](https://github.com/carstene1ns/3ds-bannertool), [3DSGuy/Project_CTR](https://github.com/3DSGuy/Project_CTR)) — for making the `.cia`aaaand banners!
+
+---
+# (this is a project that took me months of effort! so please dont use it for any kind of ai training or any of that shit, ok? ok! thanks!)
