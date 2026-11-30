@@ -640,19 +640,61 @@ bool m4a_read_metadata(const char* path,
     return foundMoov;
 }
 
-static inline int16_t apply_gain_and_limit(int16_t sample, float gain) {
-    (void)gain;
-    return sample;
+static float limDcL = 0.0f;
+static float limDcR = 0.0f;
+static float limBassL = 0.0f;
+static float limBassR = 0.0f;
+static float limMidL = 0.0f;
+static float limMidR = 0.0f;
+static float limRmsEnv = 0.15f;
+static float limEnvLow = 0.0f;
+static float limEnvMid = 0.0f;
+static float limEnvHigh = 0.0f;
+static float limBufL[SAMPLES_PER_BUF];
+static float limBufR[SAMPLES_PER_BUF];
+static float limPeakBuf[SAMPLES_PER_BUF];
+
+static void reset_limiter_state(void) {
+    volumeLimEnv = 0.0f;
+    limDcL = 0.0f;
+    limDcR = 0.0f;
+    limBassL = 0.0f;
+    limBassR = 0.0f;
+    limMidL = 0.0f;
+    limMidR = 0.0f;
+    limRmsEnv = 0.15f;
+    limEnvLow = 0.0f;
+    limEnvMid = 0.0f;
+    limEnvHigh = 0.0f;
+}
+
+static inline float soft_clip_knee(float x, float knee, float ceil) {
+    float ax = fabsf(x);
+    if (ax <= knee) return x;
+    float span = ceil - knee;
+    float d = (ax - knee) / span;
+    float y = knee + span * (d / sqrtf(1.0f + d * d));
+    return (x > 0.0f) ? y : -y;
+}
+
+static inline float compress_band_env(float pk, float* env, float atk, float rel, float thr, float ratioInv) {
+    float e = *env;
+    if (pk > e) e += atk * (pk - e);
+    else        e += rel * (pk - e);
+    *env = e;
+    if (e <= thr || e <= 1e-6f) return 1.0f;
+    float out = thr + (e - thr) * ratioInv;
+    return out / e;
 }
 
 void ear_destroyer_limiter(int16_t* dest, int frames, float gain) {
     if (!dest || frames <= 0) return;
     if (gain == 1.0f) {
-        volumeLimEnv = 0.0f;
+        reset_limiter_state();
         return;
     }
     if (gain < 1.0f) {
-        volumeLimEnv = 0.0f;
+        reset_limiter_state();
         int32_t gfp = (int32_t)(gain * 32768.0f);
         int total = frames * 2;
         for (int i = 0; i < total; i++) {
@@ -661,41 +703,135 @@ void ear_destroyer_limiter(int16_t* dest, int frames, float gain) {
         return;
     }
 
-    float env = volumeLimEnv;
+    if (gain > 2.5f) gain = 2.5f;
+    if (frames > SAMPLES_PER_BUF) frames = SAMPLES_PER_BUF;
+
+    float t = (gain - 1.0f) / 1.5f;
+    float sr = (currentSampleRate > 8000) ? (float)currentSampleRate : 44100.0f;
+    float hpHz      = 32.0f + 30.0f * t;
+    float dcCoeff   = 1.0f - expf(-2.0f * 3.14159265f * hpHz    / sr);
+    float bassCoeff = 1.0f - expf(-2.0f * 3.14159265f * 175.0f  / sr);
+    float midCoeff  = 1.0f - expf(-2.0f * 3.14159265f * 2600.0f / sr);
+    float rmsCoeff  = 1.0f - expf(-1.0f / (0.055f * sr));
+    float relCoeff  = 1.0f - expf(-1.0f / (0.014f * sr));
+    float lookDecay = expf(-1.0f / (0.0008f * sr));
+
+    float atkLow  = 1.0f - expf(-1.0f / (0.0020f * sr));
+    float relLow  = 1.0f - expf(-1.0f / (0.0320f * sr));
+    float atkMid  = 1.0f - expf(-1.0f / (0.0012f * sr));
+    float relMid  = 1.0f - expf(-1.0f / (0.0200f * sr));
+    float atkHigh = 1.0f - expf(-1.0f / (0.0008f * sr));
+    float relHigh = 1.0f - expf(-1.0f / (0.0160f * sr));
+
+    float bassGain = 1.0f + t * 2.10f;
+    float midGain  = 1.0f + t * 3.40f;
+    float highGain = 1.0f + t * 3.60f;
+    float upMax    = 1.0f + t * 1.15f;
+
+    float lowThr   = 1.0f - 0.60f * t;
+    float midThr   = 1.0f - 0.44f * t;
+    float highThr  = 1.0f - 0.54f * t;
+    float lowCeil  = 1.0f - 0.36f * t;
+    float lowKnee  = lowCeil * 0.72f;
+    float midCeil  = 1.0f - 0.04f * t;
+    float midKnee  = midCeil * 0.78f;
+    float highCeil = 1.0f - 0.20f * t;
+    float highKnee = highCeil * 0.74f;
+    float preClipCeil = 1.0f + 0.48f * t;
+
+    float dcL = limDcL;
+    float dcR = limDcR;
+    float bassL = limBassL;
+    float bassR = limBassR;
+    float midL = limMidL;
+    float midR = limMidR;
+    float rmsEnv = limRmsEnv;
+    float eLow = limEnvLow;
+    float eMid = limEnvMid;
+    float eHigh = limEnvHigh;
+
     for (int i = 0; i < frames; i++) {
         float l = (float)dest[i * 2] * (1.0f / 32768.0f);
         float r = (float)dest[i * 2 + 1] * (1.0f / 32768.0f);
-        float peak = fabsf(l);
-        if (fabsf(r) > peak) peak = fabsf(r);
 
-        if (peak > env) {
-            env = env * 0.25f + peak * 0.75f;
-        } else {
-            env = env * 0.9993f + peak * 0.0007f;
+        dcL += dcCoeff * (l - dcL);
+        dcR += dcCoeff * (r - dcR);
+        l -= dcL;
+        r -= dcR;
+
+        bassL += bassCoeff * (l - bassL);
+        bassR += bassCoeff * (r - bassR);
+        midL  += midCoeff  * (l - midL);
+        midR  += midCoeff  * (r - midR);
+
+        float bL = bassL * bassGain;
+        float bR = bassR * bassGain;
+        float pkLow = fabsf(bL);
+        if (fabsf(bR) > pkLow) pkLow = fabsf(bR);
+        float gLow = compress_band_env(pkLow, &eLow, atkLow, relLow, lowThr, 0.25f);
+        bL = soft_clip_knee(bL * gLow, lowKnee, lowCeil);
+        bR = soft_clip_knee(bR * gLow, lowKnee, lowCeil);
+
+        float mL = (midL - bassL) * midGain;
+        float mR = (midR - bassR) * midGain;
+        float pkMid = fabsf(mL);
+        if (fabsf(mR) > pkMid) pkMid = fabsf(mR);
+        float gMid = compress_band_env(pkMid, &eMid, atkMid, relMid, midThr, 0.22f);
+        mL = soft_clip_knee(mL * gMid, midKnee, midCeil);
+        mR = soft_clip_knee(mR * gMid, midKnee, midCeil);
+
+        float hL = (l - midL) * highGain;
+        float hR = (r - midR) * highGain;
+        float pkHigh = fabsf(hL);
+        if (fabsf(hR) > pkHigh) pkHigh = fabsf(hR);
+        float gHigh = compress_band_env(pkHigh, &eHigh, atkHigh, relHigh, highThr, 0.25f);
+        hL = soft_clip_knee(hL * gHigh, highKnee, highCeil);
+        hR = soft_clip_knee(hR * gHigh, highKnee, highCeil);
+
+        float pwr = 0.5f * (l * l + r * r);
+        rmsEnv += rmsCoeff * (pwr - rmsEnv);
+        float rms = sqrtf(rmsEnv + 1e-6f);
+        float upGain = 1.0f;
+        if (rms > 0.003f && rms < 0.58f) {
+            float gate = (rms < 0.018f) ? ((rms - 0.003f) / 0.015f) : 1.0f;
+            float frac = (0.58f - rms) / 0.577f;
+            upGain = 1.0f + (upMax - 1.0f) * frac * gate;
         }
 
-        float effGain = gain;
-        float wanted = env * gain;
-        if (wanted > 0.80f && env > 1e-5f) {
-            float over = wanted - 0.80f;
-            float targetPeak = 0.80f + over / (1.0f + over * 9.0f);
-            effGain = targetPeak / env;
-            if (effGain > gain) effGain = gain;
+        float xl = (bL + mL + hL) * upGain;
+        float xr = (bR + mR + hR) * upGain;
+        if (t > 0.05f) {
+            xl = soft_clip_knee(xl, 0.94f, preClipCeil);
+            xr = soft_clip_knee(xr, 0.94f, preClipCeil);
+        }
+        limBufL[i] = xl;
+        limBufR[i] = xr;
+
+        float pk = fabsf(xl);
+        if (fabsf(xr) > pk) pk = fabsf(xr);
+        limPeakBuf[i] = pk;
+    }
+
+    for (int i = frames - 2; i >= 0; i--) {
+        float nextScaled = limPeakBuf[i + 1] * lookDecay;
+        if (nextScaled > limPeakBuf[i]) limPeakBuf[i] = nextScaled;
+    }
+
+    float env = volumeLimEnv;
+    for (int i = 0; i < frames; i++) {
+        float p = limPeakBuf[i];
+        if (p > env) env = p;
+        else         env += relCoeff * (p - env);
+
+        float limGain = 1.0f;
+        if (env > 0.95f) {
+            float target = 0.95f + (env - 0.95f) * 0.30f;
+            if (target > 1.24f) target = 1.24f;
+            limGain = target / env;
         }
 
-        float ol = l * effGain;
-        float or = r * effGain;
-
-        if (fabsf(ol) > 0.90f) {
-            float s = (ol > 0.0f) ? 1.0f : -1.0f;
-            float a = fabsf(ol) - 0.90f;
-            ol = s * (0.90f + a / (1.0f + a * 10.0f));
-        }
-        if (fabsf(or) > 0.90f) {
-            float s = (or > 0.0f) ? 1.0f : -1.0f;
-            float a = fabsf(or) - 0.90f;
-            or = s * (0.90f + a / (1.0f + a * 10.0f));
-        }
+        float ol = soft_clip_knee(limBufL[i] * limGain, 0.92f, 0.999f);
+        float or = soft_clip_knee(limBufR[i] * limGain, 0.92f, 0.999f);
 
         int32_t il = (int32_t)(ol * 32767.0f);
         int32_t ir = (int32_t)(or * 32767.0f);
@@ -704,7 +840,18 @@ void ear_destroyer_limiter(int16_t* dest, int frames, float gain) {
         dest[i * 2]     = (int16_t)il;
         dest[i * 2 + 1] = (int16_t)ir;
     }
+
     volumeLimEnv = env;
+    limDcL = dcL;
+    limDcR = dcR;
+    limBassL = bassL;
+    limBassR = bassR;
+    limMidL = midL;
+    limMidR = midR;
+    limRmsEnv = rmsEnv;
+    limEnvLow = eLow;
+    limEnvMid = eMid;
+    limEnvHigh = eHigh;
 }
 
 
@@ -777,6 +924,7 @@ void stop_playback(void) {
     isPaused = false;
     samplesCompleted = 0;
     samplesFed = 0;
+    reset_limiter_state();
     reset_beat_tracking(true);
     audioStreamEOF = false;
     trackFinished = false;
@@ -906,7 +1054,267 @@ static const ov_callbacks oggFastCallbacks = {
 
 static int fill_audio_buffer(int16_t* dest, int samplesNeeded);
 
-void start_playback(const char* filePath, const char* fileName, TransitionDir transDirection) {
+void preload_track_preview(const char* filePath, const char* fileName) {
+    if (!filePath || !fileName || filePath[0] == '\0' || fileName[0] == '\0') return;
+
+    snprintf(currentTrackPath, sizeof(currentTrackPath), "%.*s", (int)(sizeof(currentTrackPath) - 1), filePath);
+    snprintf(currentTrackName, sizeof(currentTrackName), "%.*s", (int)(sizeof(currentTrackName) - 1), fileName);
+
+    char cleanTitle[256];
+    nuke_weird_utf8_chars(fileName, cleanTitle, sizeof(cleanTitle));
+    snprintf(currentTrackTitle, sizeof(currentTrackTitle), "%s", cleanTitle);
+    char* extDot = strrchr(currentTrackTitle, '.');
+    if (extDot) *extDot = '\0';
+    if (currentTrackTitle[0] == '\0') strcpy(currentTrackTitle, "Audio Track");
+
+    strcpy(currentTrackArtist, "3DS Music Library");
+    strcpy(currentTrackAlbum, "Audio Collection");
+    detectedBPM = 120.0f;
+    hasTrackBpmTag = false;
+    songTime = 0.0f;
+    songDuration = 0.0f;
+
+    load_lrc_file(filePath);
+    read_track_metadata(filePath, fileName,
+                        currentTrackTitle, sizeof(currentTrackTitle),
+                        currentTrackArtist, sizeof(currentTrackArtist),
+                        currentTrackAlbum, sizeof(currentTrackAlbum),
+                        &detectedBPM, &hasTrackBpmTag);
+
+    if (has_extension(fileName, ".mp3")) {
+        FILE* f = fopen(filePath, "rb");
+        if (f) {
+            setvbuf(f, NULL, _IOFBF, 64 * 1024);
+            long audioStartOffset = 0;
+            float id3TlenSec = 0.0f;
+            parse_mp3_id3v2_meta_into(f, NULL, 0, NULL, 0, NULL, 0, NULL, NULL, &audioStartOffset, &id3TlenSec);
+            fseek(f, audioStartOffset, SEEK_SET);
+
+            uint8_t zeroSkip[512];
+            while (true) {
+                long posNow = ftell(f);
+                size_t r = fread(zeroSkip, 1, sizeof(zeroSkip), f);
+                if (r == 0) break;
+                size_t nz = 0;
+                while (nz < r && zeroSkip[nz] == 0) nz++;
+                if (nz < r) {
+                    audioStartOffset = posNow + (long)nz;
+                    fseek(f, audioStartOffset, SEEK_SET);
+                    break;
+                }
+                audioStartOffset = posNow + (long)r;
+            }
+
+            if (mp3ReadBuffer) {
+                mp3dec_t probeDec;
+                mp3dec_init(&probeDec);
+                size_t bufLen = fread(mp3ReadBuffer, 1, FILE_READ_CHUNK, f);
+                size_t bufPos = 0;
+                mp3dec_frame_info_t info;
+                memset(&info, 0, sizeof(info));
+                int16_t tempPcm[MINIMP3_MAX_SAMPLES_PER_FRAME];
+                int samples = 0;
+                int firstFrameOffset = 0;
+
+                for (int tries = 0; tries < 64; tries++) {
+                    if (bufLen - bufPos < 4096 && !feof(f)) {
+                        size_t rem = bufLen - bufPos;
+                        if (rem > 0) memmove(mp3ReadBuffer, mp3ReadBuffer + bufPos, rem);
+                        size_t r = fread(mp3ReadBuffer + rem, 1, FILE_READ_CHUNK - rem, f);
+                        bufLen = rem + r;
+                        bufPos = 0;
+                        audioStartOffset = ftell(f) - (long)bufLen;
+                    }
+                    if (bufPos >= bufLen) break;
+                    samples = mp3dec_decode_frame(&probeDec, mp3ReadBuffer + bufPos, (int)(bufLen - bufPos), tempPcm, &info);
+                    if (samples > 0 && info.hz > 0) {
+                        firstFrameOffset = (int)bufPos + info.frame_offset;
+                        break;
+                    }
+                    if (info.frame_bytes > 0 && bufPos + info.frame_bytes <= bufLen) {
+                        bufPos += info.frame_bytes;
+                    } else {
+                        break;
+                    }
+                }
+
+                if (samples > 0 && info.hz > 0) {
+                    float vbrDuration = 0.0f;
+                    int scanStart = firstFrameOffset;
+                    int scanEnd = scanStart + 2048;
+                    if (scanEnd > (int)bufLen) scanEnd = (int)bufLen;
+
+                    int spf = 1152;
+                    if (scanStart + 4 <= (int)bufLen) {
+                        uint8_t b1 = mp3ReadBuffer[scanStart + 1];
+                        int verId = (b1 >> 3) & 3;
+                        int layer = (b1 >> 1) & 3;
+                        if (layer == 3) spf = 384;
+                        else if (layer == 1 && verId != 3) spf = 576;
+                    }
+
+                    for (int k = scanStart; k + 18 <= scanEnd; k++) {
+                        if (memcmp(mp3ReadBuffer + k, "Xing", 4) == 0 || memcmp(mp3ReadBuffer + k, "Info", 4) == 0) {
+                            uint32_t xflags = ((uint32_t)mp3ReadBuffer[k+4] << 24) |
+                                              ((uint32_t)mp3ReadBuffer[k+5] << 16) |
+                                              ((uint32_t)mp3ReadBuffer[k+6] << 8)  |
+                                              (uint32_t)mp3ReadBuffer[k+7];
+                            if (xflags & 0x01) {
+                                uint32_t totalFrames = ((uint32_t)mp3ReadBuffer[k+8]  << 24) |
+                                                       ((uint32_t)mp3ReadBuffer[k+9]  << 16) |
+                                                       ((uint32_t)mp3ReadBuffer[k+10] << 8)  |
+                                                       (uint32_t)mp3ReadBuffer[k+11];
+                                if (totalFrames > 0) {
+                                    vbrDuration = (float)((double)totalFrames * (double)spf / (double)info.hz);
+                                }
+                            }
+                            break;
+                        }
+                        if (memcmp(mp3ReadBuffer + k, "VBRI", 4) == 0) {
+                            uint32_t totalFrames = ((uint32_t)mp3ReadBuffer[k+14] << 24) |
+                                                   ((uint32_t)mp3ReadBuffer[k+15] << 16) |
+                                                   ((uint32_t)mp3ReadBuffer[k+16] << 8)  |
+                                                   (uint32_t)mp3ReadBuffer[k+17];
+                            if (totalFrames > 0) {
+                                vbrDuration = (float)((double)totalFrames * (double)spf / (double)info.hz);
+                            }
+                            break;
+                        }
+                    }
+
+                    fseek(f, 0, SEEK_END);
+                    long totalFileSz = ftell(f);
+                    long dataSize = totalFileSz - (audioStartOffset + firstFrameOffset);
+                    if (dataSize < 0) dataSize = totalFileSz;
+                    if (vbrDuration > 0.5f) {
+                        songDuration = vbrDuration;
+                    } else if (id3TlenSec > 0.5f) {
+                        songDuration = id3TlenSec;
+                    } else {
+                        long brSum = 0;
+                        int brCnt = 0;
+                        size_t probePos = bufPos + info.frame_bytes;
+                        mp3dec_t brDec;
+                        mp3dec_init(&brDec);
+                        for (int fIdx = 0; fIdx < 24 && probePos < bufLen; fIdx++) {
+                            mp3dec_frame_info_t pInfo;
+                            int ps = mp3dec_decode_frame(&brDec, mp3ReadBuffer + probePos, (int)(bufLen - probePos), NULL, &pInfo);
+                            if (pInfo.frame_bytes <= 0) break;
+                            if (ps > 0 && pInfo.bitrate_kbps > 0) {
+                                brSum += pInfo.bitrate_kbps;
+                                brCnt++;
+                            }
+                            probePos += pInfo.frame_bytes;
+                        }
+                        int estBitrate = (brCnt > 0) ? (int)(brSum / brCnt) : info.bitrate_kbps;
+                        songDuration = (estBitrate > 0) ? (float)((double)dataSize * 8.0 / ((double)estBitrate * 1000.0)) : 180.0f;
+                    }
+                }
+            }
+            fclose(f);
+        }
+    } else if (has_extension(fileName, ".wav")) {
+        drwav w;
+        if (drwav_init_file(&w, filePath, NULL)) {
+            if (w.sampleRate > 0) {
+                songDuration = (float)((double)w.totalPCMFrameCount / (double)w.sampleRate);
+            }
+            drwav_uninit(&w);
+        }
+    } else if (has_extension(fileName, ".flac")) {
+        FILE* f = fopen(filePath, "rb");
+        if (f) {
+            uint8_t hdr[4];
+            if (fread(hdr, 1, 4, f) == 4 && memcmp(hdr, "fLaC", 4) == 0) {
+                uint8_t bHdr[4];
+                if (fread(bHdr, 1, 4, f) == 4 && (bHdr[0] & 0x7F) == 0) {
+                    uint32_t bLen = ((uint32_t)bHdr[1] << 16) | ((uint32_t)bHdr[2] << 8) | (uint32_t)bHdr[3];
+                    if (bLen >= 18) {
+                        uint8_t si[18];
+                        if (fread(si, 1, 18, f) == 18) {
+                            uint32_t sr = ((uint32_t)si[10] << 12) | ((uint32_t)si[11] << 4) | ((uint32_t)si[12] >> 4);
+                            uint64_t totalSamples = ((uint64_t)(si[13] & 0x0F) << 32) |
+                                                    ((uint64_t)si[14] << 24) |
+                                                    ((uint64_t)si[15] << 16) |
+                                                    ((uint64_t)si[16] << 8)  |
+                                                    (uint64_t)si[17];
+                            if (sr > 0) {
+                                songDuration = (float)((double)totalSamples / (double)sr);
+                            }
+                        }
+                    }
+                }
+            }
+            fclose(f);
+        }
+    } else if (has_extension(fileName, ".ogg")) {
+        FILE* f = fopen(filePath, "rb");
+        if (f) {
+            setvbuf(f, NULL, _IONBF, 0);
+            fseek(f, 0, SEEK_END);
+            long fSize = ftell(f);
+            fseek(f, 0, SEEK_SET);
+            if (fSize > 0) {
+                OggVorbis_File tmpOgg;
+                oggFastStream.fp = f;
+                oggFastStream.fileSize = fSize;
+                oggFastStream.cursor = 0;
+                oggFastStream.cacheOffset = 0;
+                oggFastStream.cacheLen = 0;
+                if (ov_open_callbacks(&oggFastStream, &tmpOgg, NULL, 0, oggFastCallbacks) >= 0) {
+                    vorbis_info* vi = ov_info(&tmpOgg, -1);
+                    int sr = (vi && vi->rate > 0) ? (int)vi->rate : 44100;
+                    ogg_int64_t pcmTot = ov_pcm_total(&tmpOgg, -1);
+                    if (pcmTot > 0 && sr > 0) {
+                        songDuration = (float)((double)pcmTot / (double)sr);
+                    } else {
+                        ogg_int64_t msTot = ov_time_total(&tmpOgg, -1);
+                        songDuration = (msTot > 0) ? (float)((double)msTot / 1000.0) : 180.0f;
+                    }
+                    ov_clear(&tmpOgg);
+                } else {
+                    ogg_cb_close(&oggFastStream);
+                }
+            } else {
+                fclose(f);
+            }
+        }
+    } else if (has_extension(fileName, ".opus")) {
+        int error = 0;
+        OggOpusFile* tmpOpus = op_open_file(filePath, &error);
+        if (tmpOpus && error == 0) {
+            ogg_int64_t pcmTot = op_pcm_total(tmpOpus, -1);
+            songDuration = (pcmTot > 0) ? (float)pcmTot / 48000.0f : 180.0f;
+            op_free(tmpOpus);
+        } else if (tmpOpus) {
+            op_free(tmpOpus);
+        }
+    } else if (has_extension(fileName, ".m4a") || has_extension(fileName, ".mp4")) {
+        M4ADemuxer tmpM4a;
+        if (m4a_open(&tmpM4a, filePath)) {
+            songDuration = (tmpM4a.durationSec > 0.0f) ? tmpM4a.durationSec : 180.0f;
+            m4a_close(&tmpM4a);
+        }
+    } else if (has_extension(fileName, ".aac")) {
+        FILE* f = fopen(filePath, "rb");
+        if (f) {
+            fseek(f, 0, SEEK_END);
+            long totalFileSize = ftell(f);
+            fseek(f, 0, SEEK_SET);
+            long audioStartOffset = 0;
+            float id3TlenSec = 0.0f;
+            parse_mp3_id3v2_meta_into(f, NULL, 0, NULL, 0, NULL, 0, NULL, NULL, &audioStartOffset, &id3TlenSec);
+            long dataSize = (totalFileSize > audioStartOffset) ? (totalFileSize - audioStartOffset) : 0;
+            if (id3TlenSec > 0.5f) songDuration = id3TlenSec;
+            else songDuration = (dataSize > 0) ? (float)dataSize / 16000.0f : 180.0f;
+            fclose(f);
+        }
+    }
+
+    fake_some_waveform_bars();
+}
+
+void start_playback(const char* filePath, const char* fileName, int playIdx, TransitionDir transDirection) {
     
     stop_playback();
 
@@ -918,7 +1326,7 @@ void start_playback(const char* filePath, const char* fileName, TransitionDir tr
 
     static char cleanTitle[256];
     nuke_weird_utf8_chars(fileName, cleanTitle, sizeof(cleanTitle));
-    strncpy(currentTrackTitle, cleanTitle, sizeof(currentTrackTitle) - 1);
+    snprintf(currentTrackTitle, sizeof(currentTrackTitle), "%s", cleanTitle);
     char* extDot = strrchr(currentTrackTitle, '.');
     if (extDot) *extDot = '\0';
     if (currentTrackTitle[0] == '\0') strcpy(currentTrackTitle, "Audio Track");
@@ -1256,22 +1664,22 @@ void start_playback(const char* filePath, const char* fileName, TransitionDir tr
     LightLock_Unlock(&audioLock);
 
     int prevPlaying = playingFileIdx;
-    playingFileIdx = selectedFile;
+    playingFileIdx = playIdx;
     coverScrollCount = 0;
     coverScrollPos = 0;
 
-    if (prevPlaying == selectedFile && hasCoverCurrent && slotSongIdx[slotCurrent] == selectedFile) {
+    if (prevPlaying == playIdx && hasCoverCurrent && slotSongIdx[slotCurrent] == playIdx) {
         coverTransDir = TRANS_NONE;
         coverTransProgress = 1.0f;
-    } else if (transDirection != TRANS_NONE && prevPlaying >= 0 && prevPlaying != selectedFile && fileCount > 1 &&
-               selectedFile != find_next_song_index(prevPlaying, 1) &&
-               selectedFile != find_next_song_index(prevPlaying, -1)) {
-        int step = (selectedFile > prevPlaying) ? 1 : -1;
+    } else if (transDirection != TRANS_NONE && prevPlaying >= 0 && prevPlaying != playIdx && playCount > 1 &&
+               playIdx != find_next_song_index(prevPlaying, 1) &&
+               playIdx != find_next_song_index(prevPlaying, -1)) {
+        int step = (playIdx > prevPlaying) ? 1 : -1;
         TransitionDir dir = (step > 0) ? TRANS_NEXT : TRANS_PREV;
         int tempList[MAX_FILES];
         int tempCount = 0;
-        for (int i = prevPlaying + step; (step > 0) ? (i <= selectedFile) : (i >= selectedFile); i += step) {
-            if (!fileList[i].is_dir) {
+        for (int i = prevPlaying + step; (step > 0) ? (i <= playIdx) : (i >= playIdx); i += step) {
+            if (!playList[i].is_dir) {
                 tempList[tempCount++] = i;
             }
         }
@@ -1285,17 +1693,17 @@ void start_playback(const char* filePath, const char* fileName, TransitionDir tr
                     int idx = (k * (tempCount - 1)) / (maxSteps - 1);
                     coverScrollQueue[k] = tempList[idx];
                 }
-                coverScrollQueue[maxSteps - 1] = selectedFile;
+                coverScrollQueue[maxSteps - 1] = playIdx;
                 coverScrollCount = maxSteps;
             }
             coverScrollDir = dir;
             coverScrollPos = 0;
             advance_cover_slot_step(coverScrollQueue[0], coverScrollDir, true);
         } else {
-            advance_cover_slot_step(selectedFile, dir, false);
+            advance_cover_slot_step(playIdx, dir, false);
         }
     } else if (transDirection == TRANS_NEXT || transDirection == TRANS_PREV) {
-        advance_cover_slot_step(selectedFile, transDirection, false);
+        advance_cover_slot_step(playIdx, transDirection, false);
     } else {
         refresh_the_3_covers();
         coverTransDir = TRANS_NONE;
@@ -1306,7 +1714,7 @@ void start_playback(const char* filePath, const char* fileName, TransitionDir tr
     LightLock_Lock(&audioLock);
 
     ndspChnReset(AUDIO_CHANNEL);
-    ndspChnSetInterp(AUDIO_CHANNEL, NDSP_INTERP_LINEAR);
+    ndspChnSetInterp(AUDIO_CHANNEL, NDSP_INTERP_POLYPHASE);
     ndspChnSetRate(AUDIO_CHANNEL, (float)currentSampleRate);
     ndspChnSetFormat(AUDIO_CHANNEL, NDSP_FORMAT_STEREO_PCM16);
     float mix[12];
@@ -1346,10 +1754,10 @@ void start_playback(const char* filePath, const char* fileName, TransitionDir tr
     lyricsDebugStatus[0] = '\0';
     if (!hasLocalLrc) {
         memset(&pendingLyricsJob, 0, sizeof(pendingLyricsJob));
-        strncpy(pendingLyricsJob.songPath, currentTrackPath, sizeof(pendingLyricsJob.songPath) - 1);
-        strncpy(pendingLyricsJob.title, currentTrackTitle, sizeof(pendingLyricsJob.title) - 1);
-        strncpy(pendingLyricsJob.artist, currentTrackArtist, sizeof(pendingLyricsJob.artist) - 1);
-        strncpy(pendingLyricsJob.album, currentTrackAlbum, sizeof(pendingLyricsJob.album) - 1);
+        snprintf(pendingLyricsJob.songPath, sizeof(pendingLyricsJob.songPath), "%s", currentTrackPath);
+        snprintf(pendingLyricsJob.title, sizeof(pendingLyricsJob.title), "%s", currentTrackTitle);
+        snprintf(pendingLyricsJob.artist, sizeof(pendingLyricsJob.artist), "%s", currentTrackArtist);
+        snprintf(pendingLyricsJob.album, sizeof(pendingLyricsJob.album), "%s", currentTrackAlbum);
         pendingLyricsJob.durationSec = (int)(songDuration + 0.5f);
         pendingLyricsJob.generation = currentTrackGeneration;
         pendingLyricsJob.enqueueTimeMs = osGetTime();
@@ -1372,10 +1780,10 @@ static int fill_audio_buffer(int16_t* dest, int samplesNeeded) {
         
         while (samplesWritten < samplesNeeded && mp3PcmPos < mp3PcmCount) {
             if (mp3PcmChannels == 2) {
-                dest[samplesWritten*2]   = apply_gain_and_limit(mp3PcmResid[mp3PcmPos*2], volumeGain);
-                dest[samplesWritten*2+1] = apply_gain_and_limit(mp3PcmResid[mp3PcmPos*2+1], volumeGain);
+                dest[samplesWritten*2]   = mp3PcmResid[mp3PcmPos*2];
+                dest[samplesWritten*2+1] = mp3PcmResid[mp3PcmPos*2+1];
             } else {
-                int16_t m = apply_gain_and_limit(mp3PcmResid[mp3PcmPos], volumeGain);
+                int16_t m = mp3PcmResid[mp3PcmPos];
                 dest[samplesWritten*2] = m; dest[samplesWritten*2+1] = m;
             }
             mp3PcmPos++;
@@ -1400,10 +1808,10 @@ static int fill_audio_buffer(int16_t* dest, int samplesNeeded) {
                 int i = 0;
                 while (i < s && samplesWritten < samplesNeeded) {
                     if (info.channels == 2) {
-                        dest[samplesWritten*2]   = apply_gain_and_limit(mp3PcmResid[i*2], volumeGain);
-                        dest[samplesWritten*2+1] = apply_gain_and_limit(mp3PcmResid[i*2+1], volumeGain);
+                        dest[samplesWritten*2]   = mp3PcmResid[i*2];
+                        dest[samplesWritten*2+1] = mp3PcmResid[i*2+1];
                     } else {
-                        int16_t m = apply_gain_and_limit(mp3PcmResid[i], volumeGain);
+                        int16_t m = mp3PcmResid[i];
                         dest[samplesWritten*2] = m; dest[samplesWritten*2+1] = m;
                     }
                     samplesWritten++;
@@ -1428,10 +1836,10 @@ static int fill_audio_buffer(int16_t* dest, int samplesNeeded) {
             if (read == 0) break;
             for (drwav_uint64 i = 0; i < read; i++) {
                 if (wavState.channels == 2) {
-                    dest[samplesWritten*2]   = apply_gain_and_limit(temp[i*2], volumeGain);
-                    dest[samplesWritten*2+1] = apply_gain_and_limit(temp[i*2+1], volumeGain);
+                    dest[samplesWritten*2]   = temp[i*2];
+                    dest[samplesWritten*2+1] = temp[i*2+1];
                 } else {
-                    int16_t m = apply_gain_and_limit(temp[i], volumeGain);
+                    int16_t m = temp[i];
                     dest[samplesWritten*2] = m; dest[samplesWritten*2+1] = m;
                 }
                 samplesWritten++;
@@ -1469,10 +1877,10 @@ static int fill_audio_buffer(int16_t* dest, int samplesNeeded) {
             for (int i = 0; i < frames; i++) {
                 if (samplesWritten >= samplesNeeded) break;
                 if (currentChannels == 2) {
-                    dest[samplesWritten*2]   = apply_gain_and_limit(pcm[i*2], volumeGain);
-                    dest[samplesWritten*2+1] = apply_gain_and_limit(pcm[i*2+1], volumeGain);
+                    dest[samplesWritten*2]   = pcm[i*2];
+                    dest[samplesWritten*2+1] = pcm[i*2+1];
                 } else {
-                    int16_t m = apply_gain_and_limit(pcm[i], volumeGain);
+                    int16_t m = pcm[i];
                     dest[samplesWritten*2] = m; dest[samplesWritten*2+1] = m;
                 }
                 samplesWritten++;
@@ -1486,8 +1894,8 @@ static int fill_audio_buffer(int16_t* dest, int samplesNeeded) {
             int read = op_read_stereo(opusFile, temp, toRead * 2);
             if (read <= 0) break;
             for (int i = 0; i < read; i++) {
-                dest[samplesWritten*2]   = apply_gain_and_limit(temp[i*2], volumeGain);
-                dest[samplesWritten*2+1] = apply_gain_and_limit(temp[i*2+1], volumeGain);
+                dest[samplesWritten*2]   = temp[i*2];
+                dest[samplesWritten*2+1] = temp[i*2+1];
                 samplesWritten++;
             }
         }
@@ -1495,10 +1903,10 @@ static int fill_audio_buffer(int16_t* dest, int samplesNeeded) {
                (currentFormat == FORMAT_AAC && currentAudioFile && aacDec)) {
         while (samplesWritten < samplesNeeded && aacPcmPos < aacPcmCount) {
             if (aacPcmChannels >= 2) {
-                dest[samplesWritten*2]   = apply_gain_and_limit(aacPcmResid[aacPcmPos*aacPcmChannels], volumeGain);
-                dest[samplesWritten*2+1] = apply_gain_and_limit(aacPcmResid[aacPcmPos*aacPcmChannels+1], volumeGain);
+                dest[samplesWritten*2]   = aacPcmResid[aacPcmPos*aacPcmChannels];
+                dest[samplesWritten*2+1] = aacPcmResid[aacPcmPos*aacPcmChannels+1];
             } else {
-                int16_t s = apply_gain_and_limit(aacPcmResid[aacPcmPos], volumeGain);
+                int16_t s = aacPcmResid[aacPcmPos];
                 dest[samplesWritten*2]   = s;
                 dest[samplesWritten*2+1] = s;
             }
@@ -1560,10 +1968,10 @@ static int fill_audio_buffer(int16_t* dest, int samplesNeeded) {
 
             while (samplesWritten < samplesNeeded && aacPcmPos < aacPcmCount) {
                 if (aacPcmChannels >= 2) {
-                    dest[samplesWritten*2]   = apply_gain_and_limit(aacPcmResid[aacPcmPos*2], volumeGain);
-                    dest[samplesWritten*2+1] = apply_gain_and_limit(aacPcmResid[aacPcmPos*2+1], volumeGain);
+                    dest[samplesWritten*2]   = aacPcmResid[aacPcmPos*2];
+                    dest[samplesWritten*2+1] = aacPcmResid[aacPcmPos*2+1];
                 } else {
-                    int16_t s = apply_gain_and_limit(aacPcmResid[aacPcmPos], volumeGain);
+                    int16_t s = aacPcmResid[aacPcmPos];
                     dest[samplesWritten*2]   = s;
                     dest[samplesWritten*2+1] = s;
                 }
@@ -1684,7 +2092,7 @@ void seek_current_track(float targetSec) {
     LightLock_Lock(&audioLock);
 
     ndspChnReset(AUDIO_CHANNEL);
-    ndspChnSetInterp(AUDIO_CHANNEL, NDSP_INTERP_LINEAR);
+    ndspChnSetInterp(AUDIO_CHANNEL, NDSP_INTERP_POLYPHASE);
     ndspChnSetRate(AUDIO_CHANNEL, (float)currentSampleRate);
     ndspChnSetFormat(AUDIO_CHANNEL, NDSP_FORMAT_STEREO_PCM16);
 
@@ -1749,16 +2157,10 @@ void seek_current_track(float targetSec) {
 
     samplesCompleted = targetFrame;
     samplesFed = targetFrame;
-    beatQueueHead = 0;
-    beatQueueTail = 0;
+    reset_limiter_state();
+    reset_beat_tracking(false);
     lastDetectedBeatTime = targetSec;
     nextVisualBeatTime = targetSec;
-    visualBeatLocked = false;
-    osfWriteIdx = 0;
-    osfCount = 0;
-    osfFramesSinceCalc = 0;
-    beatPrevBass = 0.0f;
-    beatPrevMid = 0.0f;
     songTime = targetSec;
     currentLrcIndex = -1;
     lyricScrollPos = -1.0f;
@@ -1831,7 +2233,7 @@ void init_pause_bgm(void) {
     pauseBgmCursor      = 0;
 
     ndspChnReset(PAUSE_BGM_CHANNEL);
-    ndspChnSetInterp(PAUSE_BGM_CHANNEL, NDSP_INTERP_LINEAR);
+    ndspChnSetInterp(PAUSE_BGM_CHANNEL, NDSP_INTERP_POLYPHASE);
     ndspChnSetRate(PAUSE_BGM_CHANNEL, (float)rate);
     ndspChnSetFormat(PAUSE_BGM_CHANNEL, (ch == 2) ? NDSP_FORMAT_STEREO_PCM16 : NDSP_FORMAT_MONO_PCM16);
 
@@ -1883,5 +2285,95 @@ void update_pause_bgm(float dt) {
             ndspChnSetPaused(PAUSE_BGM_CHANNEL, true);
         }
     }
+}
+
+static int16_t* squashSfxBuf = NULL;
+static u32 squashSfxFrames = 0;
+static ndspWaveBuf squashSfxWaveBufs[SQUASH_SFX_VOICES];
+static int squashSfxNextVoice = 0;
+static bool hasSquashSfx = false;
+
+void init_squash_sfx(void) {
+    drwav wav;
+    if (!drwav_init_file(&wav, "romfs:/squash.wav", NULL)) return;
+    if (wav.totalPCMFrameCount == 0 || wav.channels == 0) {
+        drwav_uninit(&wav);
+        return;
+    }
+    size_t totalSamples = (size_t)wav.totalPCMFrameCount * (size_t)wav.channels;
+    size_t dataBytes = totalSamples * sizeof(int16_t);
+    squashSfxBuf = (int16_t*)linearAlloc(dataBytes);
+    if (!squashSfxBuf) {
+        drwav_uninit(&wav);
+        return;
+    }
+    drwav_uint64 framesRead = drwav_read_pcm_frames_s16(&wav, wav.totalPCMFrameCount, squashSfxBuf);
+    u32 rate = wav.sampleRate;
+    u16 ch   = wav.channels;
+    drwav_uninit(&wav);
+
+    if (framesRead == 0) {
+        linearFree(squashSfxBuf);
+        squashSfxBuf = NULL;
+        return;
+    }
+
+    squashSfxFrames = (u32)framesRead;
+    DSP_FlushDataCache(squashSfxBuf, (size_t)framesRead * (size_t)ch * sizeof(int16_t));
+
+    float mix[12] = {0};
+    mix[0] = 0.72f;
+    mix[1] = 0.72f;
+
+    for (int v = 0; v < SQUASH_SFX_VOICES; v++) {
+        memset(&squashSfxWaveBufs[v], 0, sizeof(ndspWaveBuf));
+        squashSfxWaveBufs[v].data_vaddr = squashSfxBuf;
+        squashSfxWaveBufs[v].nsamples = squashSfxFrames;
+        squashSfxWaveBufs[v].looping = false;
+        squashSfxWaveBufs[v].status = NDSP_WBUF_FREE;
+
+        int chn = SQUASH_SFX_CHANNEL + v;
+        ndspChnReset(chn);
+        ndspChnSetInterp(chn, NDSP_INTERP_POLYPHASE);
+        ndspChnSetRate(chn, (float)rate);
+        ndspChnSetFormat(chn, (ch == 2) ? NDSP_FORMAT_STEREO_PCM16 : NDSP_FORMAT_MONO_PCM16);
+        ndspChnSetMix(chn, mix);
+    }
+
+    squashSfxNextVoice = 0;
+    hasSquashSfx = true;
+}
+
+void play_squash_sfx(void) {
+    if (!hasSquashSfx || !squashSfxBuf || squashSfxFrames == 0 || isAppSuspended) return;
+    int v = squashSfxNextVoice;
+    squashSfxNextVoice = (squashSfxNextVoice + 1) % SQUASH_SFX_VOICES;
+    int chn = SQUASH_SFX_CHANNEL + v;
+
+    ndspChnWaveBufClear(chn);
+    float vol = 0.72f * ((volumeGain < 1.0f) ? volumeGain : 1.0f);
+    if (vol < 0.15f) vol = 0.15f;
+    float mix[12] = {0};
+    mix[0] = vol;
+    mix[1] = vol;
+    ndspChnSetMix(chn, mix);
+
+    squashSfxWaveBufs[v].status = NDSP_WBUF_FREE;
+    squashSfxWaveBufs[v].nsamples = squashSfxFrames;
+    ndspChnWaveBufAdd(chn, &squashSfxWaveBufs[v]);
+}
+
+void free_squash_sfx(void) {
+    if (hasSquashSfx) {
+        for (int v = 0; v < SQUASH_SFX_VOICES; v++) {
+            ndspChnWaveBufClear(SQUASH_SFX_CHANNEL + v);
+        }
+        hasSquashSfx = false;
+    }
+    if (squashSfxBuf) {
+        linearFree(squashSfxBuf);
+        squashSfxBuf = NULL;
+    }
+    squashSfxFrames = 0;
 }
 

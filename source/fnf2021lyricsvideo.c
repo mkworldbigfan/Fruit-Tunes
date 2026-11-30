@@ -64,8 +64,7 @@ void load_lrc_file(const char* songPath) { //fuck you
                 if (cleanText[0] == '\0' && text[0] != '\0') {
                     strcpy(cleanText, "~ ~ ~");
                 }
-                strncpy(lrcLines[lrcLineCount].text, cleanText, sizeof(lrcLines[lrcLineCount].text) - 1);
-                lrcLines[lrcLineCount].text[sizeof(lrcLines[lrcLineCount].text) - 1] = '\0';
+                snprintf(lrcLines[lrcLineCount].text, sizeof(lrcLines[lrcLineCount].text), "%s", cleanText);
                 lrcLineCount++;
             }
         }
@@ -144,7 +143,7 @@ char* httpc_fetch_json(const char* startUrl, uint32_t activeGen, Result* outRet,
     if (!startUrl || !hasHttpcService) return NULL;
     if (activeGen != 0 && currentTrackGeneration != activeGen) return NULL;
 
-    char urlBuf[1024];
+    char urlBuf[1280];
     snprintf(urlBuf, sizeof(urlBuf), "%s", startUrl);
 
     httpcContext ctx;
@@ -180,9 +179,10 @@ char* httpc_fetch_json(const char* startUrl, uint32_t activeGen, Result* outRet,
             return NULL;
         }
         if (outHttpStatus) *outHttpStatus = statusCode;
+        lastfm_update_utc_offset_from_http(&ctx);
 
         if ((statusCode >= 301 && statusCode <= 303) || (statusCode >= 307 && statusCode <= 308)) {
-            char nextUrl[1024];
+            char nextUrl[1280];
             if (R_SUCCEEDED(httpcGetResponseHeader(&ctx, "Location", nextUrl, sizeof(nextUrl)))) {
                 snprintf(urlBuf, sizeof(urlBuf), "%s", nextUrl);
                 httpcCancelConnection(&ctx);
@@ -298,54 +298,6 @@ static bool extract_json_lrc_field(const char* json, const char* keyWithQuotes, 
     return false;
 }
 
-static int extract_netease_song_ids(const char* json, long* outIds, int maxIds) {
-    if (!json || !outIds || maxIds <= 0) return 0;
-    const char* p = strstr(json, "\"songs\"");
-    if (!p) return 0;
-    p = strchr(p, '[');
-    if (!p) return 0;
-    p++;
-
-    int count = 0;
-    int depth = 0;
-    bool inStr = false;
-
-    while (*p != '\0' && count < maxIds) {
-        if (inStr) {
-            if (*p == '\\' && p[1] != '\0') { p += 2; continue; }
-            if (*p == '"') { inStr = false; p++; continue; }
-            p++;
-            continue;
-        }
-
-        if (*p == '"') {
-            if (depth == 1 && strncmp(p, "\"id\"", 4) == 0) {
-                const char* q = p + 4;
-                while (*q == ' ' || *q == '\t') q++;
-                if (*q == ':') {
-                    q++;
-                    while (*q == ' ' || *q == '\t') q++;
-                    long idVal = atol(q);
-                    if (idVal > 0) outIds[count++] = idVal;
-                }
-                p += 4;
-                continue;
-            }
-            inStr = true;
-            p++;
-            continue;
-        }
-
-        if (*p == '{') depth++;
-        else if (*p == '}') {
-            if (depth > 0) depth--;
-        } else if (*p == ']' && depth == 0) {
-            break;
-        }
-        p++;
-    }
-    return count;
-}
 static int extract_netease_songs(const char* json, long* outIds,
                                   char* outArtists, char* outTitles,
                                   int maxIds, int cap) {
@@ -577,7 +529,7 @@ void fnf_lyrics_slave(void* arg) {
         if (hasAlbum)  url_encode_str(job.album, encAlbum, sizeof(encAlbum));
 
         bool found = false;
-        char url[1024];
+        char url[1280];
         Result lastNetErr = 0;
         u32 lastHttpCode = 0;
         size_t jlen = 0;

@@ -14,9 +14,108 @@ static void draw_sprite_centered(int spriteIdx, float cx, float cy, float scaleX
     draw_sprite_centered_tinted(spriteIdx, cx, cy, scaleX, scaleY, NULL);
 }
 
+#define MAX_TOUCH_STARS 48
+
+typedef struct {
+    bool active;
+    float x;
+    float y;
+    float vx;
+    float vy;
+    float angle;
+    float angVel;
+    float scale;
+    float age;
+    float life;
+    int frameOff;
+} TouchStar;
+
+static TouchStar touchStars[MAX_TOUCH_STARS];
+static int touchStarNext = 0;
+
+static float rand_unit_f(void) {
+    return (float)(rand() & 0x7FFF) / 32767.0f;
+}
+
+void spawn_touch_stars(float x, float y) {
+    int count = 3 + (rand() % 3);
+    for (int i = 0; i < count; i++) {
+        TouchStar* s = &touchStars[touchStarNext];
+        touchStarNext = (touchStarNext + 1) % MAX_TOUCH_STARS;
+        float t = ((float)i + 0.5f) / (float)count;
+        float spread = (t - 0.5f) * 2.0f + (rand_unit_f() - 0.5f) * 0.45f;
+        float speedX = spread * (78.0f + rand_unit_f() * 48.0f);
+        if (fabsf(speedX) < 18.0f) speedX = (speedX >= 0.0f) ? 24.0f : -24.0f;
+
+        s->active = true;
+        s->x = x + (rand_unit_f() - 0.5f) * 8.0f;
+        s->y = y + (rand_unit_f() - 0.5f) * 8.0f;
+        s->vx = speedX;
+        s->vy = -(68.0f + rand_unit_f() * 72.0f);
+        s->angle = (rand_unit_f() - 0.5f) * 1.4f;
+        s->angVel = (rand_unit_f() - 0.5f) * 10.5f;
+        s->scale = 0.17f + rand_unit_f() * 0.09f;
+        s->age = 0.0f;
+        s->life = 0.55f + rand_unit_f() * 0.30f;
+        s->frameOff = rand() & 1;
+    }
+}
+
+void update_touch_stars(float dt) {
+    float drag = 1.0f - 1.1f * dt;
+    if (drag < 0.80f) drag = 0.80f;
+    for (int i = 0; i < MAX_TOUCH_STARS; i++) {
+        TouchStar* s = &touchStars[i];
+        if (!s->active) continue;
+        s->age += dt;
+        if (s->age >= s->life || s->y > 265.0f) {
+            s->active = false;
+            continue;
+        }
+        s->vx *= drag;
+        s->vy += 350.0f * dt;
+        s->x += s->vx * dt;
+        s->y += s->vy * dt;
+        s->angle += s->angVel * dt;
+    }
+}
+
+static void render_touch_stars(void) {
+    for (int i = 0; i < MAX_TOUCH_STARS; i++) {
+        TouchStar* s = &touchStars[i];
+        if (!s->active) continue;
+        float u = s->age / s->life;
+        if (u > 1.0f) u = 1.0f;
+        float alpha = (u < 0.55f) ? 1.0f : (1.0f - (u - 0.55f) / 0.45f);
+        if (alpha <= 0.01f) continue;
+        float popScale = (u < 0.12f) ? (0.45f + (u / 0.12f) * 0.55f) : (1.0f - u * 0.25f);
+        float sc = s->scale * popScale;
+
+        int sprIdx = ((global10FpsFrame ^ s->frameOff) == 0) ? sprites_star1_idx : sprites_star2_idx;
+        C2D_Image img = C2D_SpriteSheetGetImage(spriteSheet, sprIdx);
+        float halfW = (float)img.subtex->width * 0.5f;
+        float halfH = (float)img.subtex->height * 0.5f;
+        C2D_ImageTint tint;
+        C2D_AlphaImageTint(&tint, alpha);
+
+        C3D_Mtx saved;
+        C2D_ViewSave(&saved);
+        C2D_ViewTranslate(s->x, s->y);
+        C2D_ViewRotate(s->angle);
+        C2D_ViewScale(sc, sc);
+        C2D_DrawImageAt(img, -halfW, -halfH, 0.89f, &tint, 1.0f, 1.0f);
+        C2D_ViewRestore(&saved);
+    }
+}
+
+void trigger_gustina_squash(void) {
+    gustinaSquashTime = 0.001f;
+    play_squash_sfx();
+}
+
 static bool list_row_is_active_track(int idx) {
     if (!isPlaying || idx < 0 || idx >= fileCount || fileList[idx].is_dir) return false;
-    char rowPath[1024];
+    char rowPath[1280];
     if (strcmp(currentDir, "sdmc:/") == 0) snprintf(rowPath, sizeof(rowPath), "sdmc:/%s", fileList[idx].name);
     else snprintf(rowPath, sizeof(rowPath), "%s/%s", currentDir, fileList[idx].name);
     return strcmp(currentTrackPath, rowPath) == 0;
@@ -653,28 +752,53 @@ void render_top_screen(void) {
     int wifiIcon = isWifiConnected
         ? ((global10FpsFrame == 0) ? sprites_wifi1_idx : sprites_wifi2_idx)
         : ((global10FpsFrame == 0) ? sprites_nowifi1_idx : sprites_nowifi2_idx);
-    draw_sprite_centered(wifiIcon, CFG_WIFI_ICON_X, CFG_WIFI_ICON_Y, CFG_WIFI_ICON_SCALE, CFG_WIFI_ICON_SCALE);
+    draw_sprite_centered_z(wifiIcon, CFG_WIFI_ICON_X, CFG_WIFI_ICON_Y, CFG_WIFI_ICON_SCALE, CFG_WIFI_ICON_SCALE, CFG_DEPTH_TEXTS);
+
+    int battIcon;
+    if (batteryLevel >= 5) {
+        battIcon = (global10FpsFrame == 0) ? sprites_batteryfull1_idx : sprites_batteryfull2_idx;
+    } else if (batteryLevel == 4) {
+        battIcon = (global10FpsFrame == 0) ? sprites_battery3_1_idx : sprites_battery3_2_idx;
+    } else if (batteryLevel == 3) {
+        battIcon = (global10FpsFrame == 0) ? sprites_battery2_1_idx : sprites_battery2_2_idx;
+    } else {
+        battIcon = (global10FpsFrame == 0) ? sprites_battery1_1_idx : sprites_battery1_2_idx;
+    }
+    draw_sprite_centered_z(battIcon, CFG_BATTERY_ICON_X, CFG_BATTERY_ICON_Y, CFG_BATTERY_ICON_SCALE, CFG_BATTERY_ICON_SCALE, CFG_DEPTH_TEXTS);
+    if (batteryCharging) {
+        int chgIcon = (global10FpsFrame == 0) ? sprites_charging1_idx : sprites_charging2_idx;
+        draw_sprite_centered_z(chgIcon, CFG_CHARGING_ICON_X, CFG_CHARGING_ICON_Y, CFG_CHARGING_ICON_SCALE, CFG_CHARGING_ICON_SCALE, CFG_DEPTH_TEXTS);
+    }
+
+    float metaRaw = (lyricsViewMix < 0.5f) ? (1.0f - lyricsViewMix * 2.0f) : 0.0f;
+    float metaAlpha = metaRaw * metaRaw * (3.0f - 2.0f * metaRaw);
+    float lrcRaw = (lyricsViewMix > 0.5f) ? ((lyricsViewMix - 0.5f) * 2.0f) : 0.0f;
+    float lrcAlpha = lrcRaw * lrcRaw * (3.0f - 2.0f * lrcRaw);
+    bool hasRenderableLyric = (lrcLineCount > 0 && currentLrcIndex >= 0 && lrcLines[currentLrcIndex].text[0] != '\0');
 
     if (nlEase > 0.02f) {
-        if (lyricsEnabled && lrcLineCount > 0 && currentLrcIndex >= 0 && lrcLines[currentLrcIndex].text[0] != '\0') {
+        float centerLrcAlpha = nlEase * lrcAlpha;
+        float centerMetaAlpha = nlEase * metaAlpha;
+        if (centerLrcAlpha > 0.01f && hasRenderableLyric) {
             float scrollPos = (lyricScrollPos >= 0.0f) ? lyricScrollPos : (float)currentLrcIndex;
             float rel = (float)currentLrcIndex - scrollPos;
             if (rel > 1.0f) rel = 1.0f;
             if (rel < -1.0f) rel = -1.0f;
 
             if (currentLrcIndex > 0 && rel > 0.04f && lrcLines[currentLrcIndex - 1].text[0] != '\0') {
-                float outAlpha = 255.0f * rel * nlEase;
+                float outAlpha = 255.0f * rel * centerLrcAlpha;
                 float outY = 160.0f - (1.0f - rel) * 10.0f;
                 float outScale = 0.50f - (1.0f - rel) * 0.06f;
                 draw_wrapped_lyrics(200.0f, outY, 320.0f, outScale, C2D_Color32(255, 255, 255, (u32)outAlpha), lrcLines[currentLrcIndex - 1].text);
             }
 
-            float inAlpha = (1.0f - fabsf(rel) * 0.75f) * 255.0f * nlEase;
+            float inAlpha = (1.0f - fabsf(rel) * 0.75f) * 255.0f * centerLrcAlpha;
             float inY = 160.0f + rel * 10.0f;
             float inScale = 0.50f - fabsf(rel) * 0.05f + beatPulseVal * 0.015f;
             draw_wrapped_lyrics(200.0f, inY, 320.0f, inScale, C2D_Color32(255, 255, 255, (u32)inAlpha), lrcLines[currentLrcIndex].text);
-        } else {
-            u32 aCol = C2D_Color32(255, 255, 255, (u32)(255.0f * nlEase));
+        }
+        if (centerMetaAlpha > 0.01f) {
+            u32 aCol = C2D_Color32(255, 255, 255, (u32)(255.0f * centerMetaAlpha));
             int songIcon = (global10FpsFrame == 0) ? sprites_song1_idx : sprites_song2_idx;
             float titleScale = 0.56f;
             float titleW = measure_custom_font(titleScale, currentTrackTitle);
@@ -683,12 +807,18 @@ void render_top_screen(void) {
             float totalW = 20.0f + shownW;
             float startX = 200.0f - totalW * 0.5f;
 
-            draw_sprite_centered(songIcon, startX + 8.0f, 169.0f, 0.65f, 0.65f);
+            C2D_ImageTint iconTint;
+            C2D_AlphaImageTint(&iconTint, centerMetaAlpha);
+            draw_sprite_centered_tinted(songIcon, startX + 8.0f, 169.0f, 0.65f, 0.65f, &iconTint);
             draw_marquee_font(startX + 20.0f, 158.0f, maxTextW, titleScale, aCol, currentTrackTitle, uiElapsedTime);
         }
     }
 
-    if (nlEase < 0.99f && lyricsEnabled && lrcLineCount > 0 && currentLrcIndex >= 0 && lrcLines[currentLrcIndex].text[0] != '\0') {
+    float sideVis = 1.0f - nlEase;
+    float sideLrcAlpha = sideVis * lrcAlpha;
+    float sideMetaAlpha = sideVis * metaAlpha;
+
+    if (sideLrcAlpha > 0.01f && hasRenderableLyric) {
         float scrollPos = (lyricScrollPos >= 0.0f) ? lyricScrollPos : (float)currentLrcIndex;
         int centerIdx = (int)floorf(scrollPos + 0.5f);
         float lineStep = CFG_LYRICS_NEXT_Y - CFG_LYRICS_ACTIVE_Y;
@@ -723,6 +853,7 @@ void render_top_screen(void) {
                 alpha = 140.0f * (1.0f - t);
             }
 
+            alpha *= sideLrcAlpha;
             if (alpha <= 1.0f) continue;
             u32 color = C2D_Color32(255, 255, 255, (u32)alpha);
 
@@ -730,23 +861,24 @@ void render_top_screen(void) {
                 draw_wrapped_lyrics(CFG_LYRICS_CENTER_X, y, CFG_LYRICS_MAX_WIDTH, scale, color, lrcLines[i].text);
             }
         }
-    } else if (nlEase < 0.99f && (!lyricsEnabled || lrcLineCount == 0 || currentLrcIndex < 0)) {
-        
+    }
+    if (sideMetaAlpha > 0.01f) {
         int songIcon   = (global10FpsFrame == 0) ? sprites_song1_idx : sprites_song2_idx;
         int artistIcon = (global10FpsFrame == 0) ? sprites_artist1_idx : sprites_artist2_idx;
         int albumIcon  = (global10FpsFrame == 0) ? sprites_album1_idx : sprites_album2_idx;
 
-        
-        draw_sprite_centered(songIcon, CFG_META_ICONS_X, CFG_META_ICON_SONG_Y, CFG_META_ICONS_SCALE, CFG_META_ICONS_SCALE);
-        draw_marquee_font(CFG_META_TEXT_X, CFG_META_TITLE_Y, CFG_META_TEXT_WIDTH, CFG_META_TITLE_SCALE, C2D_Color32(255, 255, 255, 255), currentTrackTitle, uiElapsedTime);
+        C2D_ImageTint metaTint;
+        C2D_AlphaImageTint(&metaTint, sideMetaAlpha);
+        u32 metaCol = C2D_Color32(255, 255, 255, (u32)(255.0f * sideMetaAlpha));
 
-        
-        draw_sprite_centered(artistIcon, CFG_META_ICONS_X, CFG_META_ICON_ARTIST_Y, CFG_META_ICONS_SCALE, CFG_META_ICONS_SCALE);
-        draw_marquee_font(CFG_META_TEXT_X, CFG_META_ARTIST_Y, CFG_META_TEXT_WIDTH, CFG_META_ARTIST_SCALE, C2D_Color32(255, 255, 255, 255), currentTrackArtist, uiElapsedTime);
+        draw_sprite_centered_tinted(songIcon, CFG_META_ICONS_X, CFG_META_ICON_SONG_Y, CFG_META_ICONS_SCALE, CFG_META_ICONS_SCALE, &metaTint);
+        draw_marquee_font(CFG_META_TEXT_X, CFG_META_TITLE_Y, CFG_META_TEXT_WIDTH, CFG_META_TITLE_SCALE, metaCol, currentTrackTitle, uiElapsedTime);
 
-        
-        draw_sprite_centered(albumIcon, CFG_META_ICONS_X, CFG_META_ICON_ALBUM_Y, CFG_META_ICONS_SCALE, CFG_META_ICONS_SCALE);
-        draw_marquee_font(CFG_META_TEXT_X, CFG_META_ALBUM_Y, CFG_META_TEXT_WIDTH, CFG_META_ALBUM_SCALE, C2D_Color32(255, 255, 255, 255), currentTrackAlbum, uiElapsedTime);
+        draw_sprite_centered_tinted(artistIcon, CFG_META_ICONS_X, CFG_META_ICON_ARTIST_Y, CFG_META_ICONS_SCALE, CFG_META_ICONS_SCALE, &metaTint);
+        draw_marquee_font(CFG_META_TEXT_X, CFG_META_ARTIST_Y, CFG_META_TEXT_WIDTH, CFG_META_ARTIST_SCALE, metaCol, currentTrackArtist, uiElapsedTime);
+
+        draw_sprite_centered_tinted(albumIcon, CFG_META_ICONS_X, CFG_META_ICON_ALBUM_Y, CFG_META_ICONS_SCALE, CFG_META_ICONS_SCALE, &metaTint);
+        draw_marquee_font(CFG_META_TEXT_X, CFG_META_ALBUM_Y, CFG_META_TEXT_WIDTH, CFG_META_ALBUM_SCALE, metaCol, currentTrackAlbum, uiElapsedTime);
     }
 
     float waveCenterY = CFG_WAVE_CENTER_Y;
@@ -823,17 +955,45 @@ void render_bottom_screen(void) {
     else if (gustinaSpriteIdx == sprites_gustinaBopRight3_idx) customIdx = 9;
 
     float gustinaX = (bottomScreenMode == 1) ? (CFG_GUSTINA_X + 18.0f) : CFG_GUSTINA_X;
+    float sqX = 1.0f;
+    float sqY = 1.0f;
+    if (gustinaSquashTime > 0.0f) {
+        float t = gustinaSquashTime;
+        if (t < 0.055f) {
+            sqX = 1.15f;
+            sqY = 0.86f;
+        } else if (t < 0.135f) {
+            float u = (t - 0.055f) / 0.080f;
+            sqX = 1.15f + (0.97f - 1.15f) * u;
+            sqY = 0.86f + (1.03f - 0.86f) * u;
+        } else if (t < 0.20f) {
+            float u = (t - 0.135f) / 0.065f;
+            sqX = 0.97f + (1.00f - 0.97f) * u;
+            sqY = 1.03f + (1.00f - 1.03f) * u;
+        }
+    }
 
     if (customIdx >= 0 && hasCustomGustina[customIdx]) {
         C2D_Image customImg = { &customGustinaTex[customIdx], &customGustinaSubtex[customIdx] };
         float sh = (customGustinaSubtex[customIdx].height > 0) ? (float)customGustinaSubtex[customIdx].height : 198.0f;
         float sw = (customGustinaSubtex[customIdx].width  > 0) ? (float)customGustinaSubtex[customIdx].width  : 160.0f;
-        float drawScale = (198.0f * CFG_GUSTINA_SCALE_Y) / sh;
-        float w = sw * drawScale;
-        float h = sh * drawScale;
-        C2D_DrawImageAt(customImg, gustinaX - (w * 0.5f), CFG_GUSTINA_Y - (h * 0.5f), 0.70f, NULL, drawScale, drawScale);
+        float baseScale = (198.0f * CFG_GUSTINA_SCALE_Y) / sh;
+        float baseH = sh * baseScale;
+        float drawScaleX = baseScale * sqX;
+        float drawScaleY = baseScale * sqY;
+        float drawW = sw * drawScaleX;
+        float drawH = sh * drawScaleY;
+        float pivotY = CFG_GUSTINA_Y + (baseH * 0.5f);
+        C2D_DrawImageAt(customImg, gustinaX - (drawW * 0.5f), pivotY - drawH, 0.70f, NULL, drawScaleX, drawScaleY);
     } else {
-        draw_sprite_centered(gustinaSpriteIdx, gustinaX, CFG_GUSTINA_Y, CFG_GUSTINA_SCALE_X, CFG_GUSTINA_SCALE_Y);
+        C2D_Image gImg = C2D_SpriteSheetGetImage(spriteSheet, gustinaSpriteIdx);
+        float baseH = (float)gImg.subtex->height * CFG_GUSTINA_SCALE_Y;
+        float drawScaleX = CFG_GUSTINA_SCALE_X * sqX;
+        float drawScaleY = CFG_GUSTINA_SCALE_Y * sqY;
+        float drawW = (float)gImg.subtex->width * drawScaleX;
+        float drawH = (float)gImg.subtex->height * drawScaleY;
+        float pivotY = CFG_GUSTINA_Y + (baseH * 0.5f);
+        C2D_DrawImageAt(gImg, gustinaX - (drawW * 0.5f), pivotY - drawH, 0.70f, NULL, drawScaleX, drawScaleY);
     }
 
     if (bottomScreenMode == 0) {
@@ -894,12 +1054,13 @@ void render_bottom_screen(void) {
                 C2D_AlphaImageTint(&nextTint, rVis);
                 draw_sprite_centered_tinted(nextIcon, CFG_NEXT_ICON_X, CFG_NEXT_ICON_Y, CFG_NEXT_ICON_SCALE, CFG_NEXT_ICON_SCALE, &nextTint);
 
-                int nextIdx = find_next_song_index(selectedFile, 1);
+                int curPlayIdx = (playingFileIdx >= 0 && playingFileIdx < playCount) ? playingFileIdx : 0;
+                int nextIdx = find_next_song_index(curPlayIdx, 1);
                 u32 nextCol = C2D_Color32(255, 255, 255, nextAlpha);
                 if (shuffleEnabled) {
-                    if (upcomingShuffleIdx < 0 || upcomingShuffleIdx >= fileCount || fileList[upcomingShuffleIdx].is_dir ||
-                        (fileCount > 1 && upcomingShuffleIdx == selectedFile)) {
-                        upcomingShuffleIdx = find_random_song_index(selectedFile);
+                    if (upcomingShuffleIdx < 0 || upcomingShuffleIdx >= playCount || playList[upcomingShuffleIdx].is_dir ||
+                        (playCount > 1 && upcomingShuffleIdx == curPlayIdx)) {
+                        upcomingShuffleIdx = find_random_song_index(curPlayIdx);
                     }
                     if (upcomingShuffleIdx >= 0) {
                         draw_marquee_font(CFG_NEXT_TEXT_X, CFG_NEXT_TEXT_Y, CFG_NEXT_TEXT_WIDTH, CFG_NEXT_TEXT_SCALE, nextCol, get_next_song_display(upcomingShuffleIdx, false), uiElapsedTime);
@@ -932,7 +1093,10 @@ void render_bottom_screen(void) {
         draw_custom_font(92.0f, 5.0f, 0.40f, lrcToggleCol, lrcLabel);
 
         u32 barBtnCol = bottomWaveThingyMode ? C2D_Color32(255, 255, 255, 255) : C2D_Color32(255, 255, 255, 255);
-        draw_custom_font(10.0f, 18.0f, 0.40f, barBtnCol, bottomWaveThingyMode ? "R: Info" : "R: Bar");
+        draw_custom_font(10.0f, 18.0f, 0.40f, barBtnCol, bottomWaveThingyMode ? "SEL: Info" : "SEL: Bar");
+        if (lrControlsLocked) {
+            draw_custom_font(92.0f, 18.0f, 0.36f, C2D_Color32(255, 170, 120, 235), "L/R: LOCK");
+        }
 
     } else {
         // i hate when the font thing kills backgroundd
@@ -959,7 +1123,7 @@ void render_bottom_screen(void) {
         draw_custom_font(232.0f, 220.0f, 0.40f, C2D_Color32(255, 255, 255, 255), "SEL: Search");
 
         if (searchFilter[0] != '\0') {
-            char fPill[48];
+            char fPill[80];
             snprintf(fPill, sizeof(fPill), "Search filter: %s", searchFilter);
             char fTrunc[40];
             utf8_truncate_chars(fPill, fTrunc, sizeof(fTrunc), 24);
@@ -968,14 +1132,15 @@ void render_bottom_screen(void) {
 
         int cursorIcon = (global10FpsFrame == 0) ? sprites_cursor1_idx : sprites_cursor2_idx;
 
-        if (fileCount == 0) {
+        bool hasNoItems = (fileCount == 0) || (fileCount == 1 && fileList[0].is_dir && strcmp(fileList[0].name, "..") == 0);
+        if (hasNoItems) {
             draw_custom_font(24.0f, 80.0f, 0.38f, C2D_Color32(255, 220, 160, 255), "nothingburger :(");
         }
         for (int i = 0; i < CFG_LIST_VISIBLE_ROWS; i++) {
             int idx = scrollOffset + i;
             float rowY = CFG_LIST_ROW_START_Y + (i * CFG_LIST_ROW_HEIGHT);
             if (idx < fileCount) {
-                char rowPath[1024];
+                char rowPath[1280];
                 if (strcmp(currentDir, "sdmc:/") == 0) snprintf(rowPath, sizeof(rowPath), "sdmc:/%s", fileList[idx].name);
                 else snprintf(rowPath, sizeof(rowPath), "%s/%s", currentDir, fileList[idx].name);
                 bool isDirRow = fileList[idx].is_dir;
@@ -1028,6 +1193,8 @@ void render_bottom_screen(void) {
         draw_custom_font(105.0f, 220.0f, 0.45f, C2D_Color32(220, 220, 220, 220), countStr);
     }
 
+    render_touch_stars();
+
     float dimFocus = (longBreakFocus > idleDimFocus) ? longBreakFocus : idleDimFocus;
     if (dimFocus > 0.01f) {
         float dEase = dimFocus * dimFocus * (3.0f - 2.0f * dimFocus);
@@ -1052,11 +1219,9 @@ void open_3ds_keyboard_thingy(u64* lastTickPtr) {
         strncpy(searchFilter, inputBuf, sizeof(searchFilter) - 1);
         searchFilter[sizeof(searchFilter) - 1] = '\0';
         apply_file_filter();
-        refresh_the_3_covers();
     } else if (btn == SWKBD_BUTTON_LEFT) {
         searchFilter[0] = '\0';
         apply_file_filter();
-        refresh_the_3_covers();
     }
     if (lastTickPtr) *lastTickPtr = osGetTime();
 }
@@ -1071,7 +1236,7 @@ void load_gustina_mod_slop(void) {
 
     for (int i = 0; i < 10; i++) {
         char path[256];
-        snprintf(path, sizeof(path), "sdmc:/3ds/MCMP/mods/%s", filenames[i]);
+        snprintf(path, sizeof(path), MODS_DIR "/%s", filenames[i]);
         
         FILE* f = fopen(path, "rb");
         if (f) {

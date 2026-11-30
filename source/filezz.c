@@ -39,9 +39,6 @@ void apply_file_filter(void) {
     if (selectedFile >= CFG_LIST_VISIBLE_ROWS) {
         scrollOffset = selectedFile - CFG_LIST_VISIBLE_ROWS + 1;
     }
-    for (int s = 0; s < 4; s++) slotSongIdx[s] = -1;
-    upcomingShuffleIdx = -1;
-    cachedNextIdx = -2;
 }
 
 //carpetazz!!
@@ -52,10 +49,30 @@ static bool is_audio_file_name(const char* n) {
            has_extension(n, ".aac");
 }
 
-static void join_dir_path(char* out, size_t outSz, const char* dir, const char* name) {
+void join_dir_path(char* out, size_t outSz, const char* dir, const char* name) {
     size_t n = strlen(dir);
     if (n > 0 && dir[n - 1] == '/') snprintf(out, outSz, "%s%s", dir, name);
     else snprintf(out, outSz, "%s/%s", dir, name);
+}
+
+static void normalize_dir_path(char* path) {
+    if (!path) return;
+    size_t len = strlen(path);
+    while (len > 6 && path[len - 1] == '/') {
+        path[--len] = '\0';
+    }
+    if (strcmp(path, "sdmc:") == 0 || path[0] == '\0') {
+        strcpy(path, "sdmc:/");
+    }
+}
+
+static bool is_entry_directory(const char* dirPath, const struct dirent* ent) {
+    if (ent->d_type == DT_DIR) return true;
+    if (ent->d_type != DT_UNKNOWN) return false;
+    char fullPath[1280];
+    join_dir_path(fullPath, sizeof(fullPath), dirPath, ent->d_name);
+    struct stat st;
+    return (stat(fullPath, &st) == 0 && S_ISDIR(st.st_mode));
 }
 
 static int compare_entry_names(const void* a, const void* b) {
@@ -72,15 +89,11 @@ static void scan_directory(const char* path, bool wantDirs) {
         const char* name = ent->d_name;
         if (strcmp(name, ".") == 0 || strcmp(name, "..") == 0) continue;
 
-        bool isAudio = is_audio_file_name(name);
+        bool isDir = is_entry_directory(path, ent);
         if (wantDirs) {
-            if (isAudio) continue;
-            char fullPath[1024];
-            join_dir_path(fullPath, sizeof(fullPath), path, name);
-            struct stat st;
-            if (stat(fullPath, &st) != 0 || !S_ISDIR(st.st_mode)) continue;
-        } else if (!isAudio) {
-            continue;
+            if (!isDir) continue;
+        } else {
+            if (isDir || !is_audio_file_name(name)) continue;
         }
 
         snprintf(allFileList[allFileCount].name, sizeof(allFileList[allFileCount].name), "%s", name);
@@ -90,26 +103,41 @@ static void scan_directory(const char* path, bool wantDirs) {
     closedir(dir);
 }
 
+bool go_parent_directory(void) {
+    normalize_dir_path(currentDir);
+    if (strcmp(currentDir, "sdmc:/") == 0) return false;
+    char* s = strrchr(currentDir, '/');
+    if (s && s > currentDir + 5) *s = '\0';
+    else strcpy(currentDir, "sdmc:/");
+    load_directory(currentDir);
+    return true;
+}
+
 void load_directory(const char* path) {
     allFileCount = 0;
     fileCount = 0;
     selectedFile = 0;
     scrollOffset = 0;
     searchFilter[0] = '\0';
-    for (int s = 0; s < 4; s++) slotSongIdx[s] = -1;
 
-    if (path != currentDir) snprintf(currentDir, sizeof(currentDir), "%s", path);
+    if (path && path != currentDir) snprintf(currentDir, sizeof(currentDir), "%s", path);
+    normalize_dir_path(currentDir);
 
     DIR* probe = opendir(currentDir);
-    if (!probe) {
-        strcpy(currentDir, "sdmc:/");
+    while (!probe && strcmp(currentDir, "sdmc:/") != 0) {
+        char* s = strrchr(currentDir, '/');
+        if (s && s > currentDir + 5) *s = '\0';
+        else strcpy(currentDir, "sdmc:/");
         probe = opendir(currentDir);
-        if (!probe) return;
+    }
+    if (!probe) {
+        apply_file_filter();
+        return;
     }
     closedir(probe);
 
     int dirStart = 0;
-    if (strcmp(currentDir, "sdmc:/") != 0 && strcmp(currentDir, "sdmc:") != 0) {
+    if (strcmp(currentDir, "sdmc:/") != 0) {
         strcpy(allFileList[allFileCount].name, "..");
         allFileList[allFileCount].is_dir = true;
         allFileCount++;
@@ -375,28 +403,31 @@ typedef struct {
     size_t titleSz;
     char* outArtist;
     size_t artistSz;
+    char* outAlbum;
+    size_t albumSz;
+    float* outBpm;
+    bool* outHasBpm;
 } OggSummaryCtx;
 
 static void on_ogg_summary_comment(const char* comment, int len, void* userData) {
     OggSummaryCtx* ctx = (OggSummaryCtx*)userData;
     if (!ctx) return;
-    apply_oggshit_kv(comment, len, ctx->outTitle, ctx->titleSz, ctx->outArtist, ctx->artistSz, NULL, 0, NULL, NULL);
+    apply_oggshit_kv(comment, len, ctx->outTitle, ctx->titleSz, ctx->outArtist, ctx->artistSz,
+                     ctx->outAlbum, ctx->albumSz, ctx->outBpm, ctx->outHasBpm);
 }
 
-static void read_track_summary_tags(const char* filePath, const char* fileName,
-                                    char* outTitle, size_t titleSz,
-                                    char* outArtist, size_t artistSz) {
-    char noExt[256];
-    strip_extension_copy(fileName, noExt, sizeof(noExt));
-    nuke_weird_utf8_chars(noExt, outTitle, titleSz);
-    if (outTitle[0] == '\0') snprintf(outTitle, titleSz, "Audio Track");
-    outArtist[0] = '\0';
+void read_track_metadata(const char* filePath, const char* fileName,
+                         char* outTitle, size_t titleSz,
+                         char* outArtist, size_t artistSz,
+                         char* outAlbum, size_t albumSz,
+                         float* outBpm, bool* outHasBpm) {
     if (!filePath || !fileName) return;
 
     if (has_extension(fileName, ".mp3")) {
         FILE* f = fopen(filePath, "rb");
         if (f) {
-            parse_mp3_id3v2_meta_into(f, outTitle, titleSz, outArtist, artistSz, NULL, 0, NULL, NULL, NULL, NULL);
+            parse_mp3_id3v2_meta_into(f, outTitle, titleSz, outArtist, artistSz, outAlbum, albumSz,
+                                      outBpm, outHasBpm, NULL, NULL);
             fclose(f);
         }
     } else if (has_extension(fileName, ".flac")) {
@@ -424,7 +455,9 @@ static void read_track_summary_tags(const char* filePath, const char* fileName,
                                         uint32_t slen = ((uint32_t)vcBuf[pos]) | ((uint32_t)vcBuf[pos+1] << 8) | ((uint32_t)vcBuf[pos+2] << 16) | ((uint32_t)vcBuf[pos+3] << 24);
                                         pos += 4;
                                         if (slen > bLen - pos) break;
-                                        apply_oggshit_kv((const char*)(vcBuf + pos), (int)slen, outTitle, titleSz, outArtist, artistSz, NULL, 0, NULL, NULL);
+                                        apply_oggshit_kv((const char*)(vcBuf + pos), (int)slen,
+                                                         outTitle, titleSz, outArtist, artistSz,
+                                                         outAlbum, albumSz, outBpm, outHasBpm);
                                         pos += slen;
                                     }
                                 }
@@ -440,27 +473,40 @@ static void read_track_summary_tags(const char* filePath, const char* fileName,
             fclose(f);
         }
     } else if (has_extension(fileName, ".ogg") || has_extension(fileName, ".opus")) {
-        OggSummaryCtx ctx = { outTitle, titleSz, outArtist, artistSz };
+        OggSummaryCtx ctx = { outTitle, titleSz, outArtist, artistSz, outAlbum, albumSz, outBpm, outHasBpm };
         ogg_scan(filePath, 1024 * 1024, on_ogg_summary_comment, &ctx);
     } else if (has_extension(fileName, ".m4a") || has_extension(fileName, ".mp4")) {
-        m4a_read_metadata(filePath, outTitle, titleSz, outArtist, artistSz, NULL, 0, NULL, NULL, NULL, NULL);
+        m4a_read_metadata(filePath, outTitle, titleSz, outArtist, artistSz, outAlbum, albumSz,
+                          outBpm, outHasBpm, NULL, NULL);
     } else if (has_extension(fileName, ".aac")) {
         FILE* f = fopen(filePath, "rb");
         if (f) {
-            parse_mp3_id3v2_meta_into(f, outTitle, titleSz, outArtist, artistSz, NULL, 0, NULL, NULL, NULL, NULL);
+            parse_mp3_id3v2_meta_into(f, outTitle, titleSz, outArtist, artistSz, outAlbum, albumSz,
+                                      outBpm, outHasBpm, NULL, NULL);
             fclose(f);
         }
     }
 }
 
+static void read_track_summary_tags(const char* filePath, const char* fileName,
+                                    char* outTitle, size_t titleSz,
+                                    char* outArtist, size_t artistSz) {
+    char noExt[256];
+    strip_extension_copy(fileName, noExt, sizeof(noExt));
+    nuke_weird_utf8_chars(noExt, outTitle, titleSz);
+    if (outTitle[0] == '\0') snprintf(outTitle, titleSz, "Audio Track");
+    outArtist[0] = '\0';
+    read_track_metadata(filePath, fileName, outTitle, titleSz, outArtist, artistSz, NULL, 0, NULL, NULL);
+}
+
 const char* get_next_song_display(int targetIdx, bool repeating) {
-    if (targetIdx < 0 || targetIdx >= fileCount || fileList[targetIdx].is_dir) {
+    if (targetIdx < 0 || targetIdx >= playCount || playList[targetIdx].is_dir) {
         return ": ---";
     }
     if (cachedNextIdx == targetIdx &&
         cachedNextRepeat == repeating &&
         cachedNextGen == currentTrackGeneration &&
-        strcmp(cachedNextDir, currentDir) == 0) {
+        strcmp(cachedNextDir, playDir) == 0) {
         return cachedNextDisplay;
     }
 
@@ -469,15 +515,14 @@ const char* get_next_song_display(int targetIdx, bool repeating) {
 
     if (repeating && isPlaying) {
         snprintf(title, sizeof(title), "%s", currentTrackTitle);
-        if (title[0] == '\0') strip_extension_copy(fileList[targetIdx].name, title, sizeof(title));
+        if (title[0] == '\0') strip_extension_copy(playList[targetIdx].name, title, sizeof(title));
         if (strcmp(currentTrackArtist, "3DS Music Library") != 0) {
             snprintf(artist, sizeof(artist), "%s", currentTrackArtist);
         }
     } else {
-        char fp[1024];
-        if (strcmp(currentDir, "sdmc:/") == 0) snprintf(fp, sizeof(fp), "sdmc:/%s", fileList[targetIdx].name);
-        else snprintf(fp, sizeof(fp), "%s/%s", currentDir, fileList[targetIdx].name);
-        read_track_summary_tags(fp, fileList[targetIdx].name, title, sizeof(title), artist, sizeof(artist));
+        char fp[1280];
+        join_dir_path(fp, sizeof(fp), playDir, playList[targetIdx].name);
+        read_track_summary_tags(fp, playList[targetIdx].name, title, sizeof(title), artist, sizeof(artist));
     }
 
     if (artist[0] != '\0') {
@@ -489,17 +534,18 @@ const char* get_next_song_display(int targetIdx, bool repeating) {
     cachedNextIdx = targetIdx;
     cachedNextRepeat = repeating;
     cachedNextGen = currentTrackGeneration;
-    snprintf(cachedNextDir, sizeof(cachedNextDir), "%s", currentDir);
+    snprintf(cachedNextDir, sizeof(cachedNextDir), "%s", playDir);
     return cachedNextDisplay;
 }
 
 
 int find_next_song_index(int fromIdx, int step) {
-    if (fileCount <= 0) return -1;
-    for (int k = 1; k <= fileCount; k++) {
-        int idx = (fromIdx + step * k) % fileCount;
-        if (idx < 0) idx += fileCount;
-        if (!fileList[idx].is_dir) return idx;
+    if (playCount <= 0) return -1;
+    if (fromIdx < 0 || fromIdx >= playCount) fromIdx = 0;
+    for (int k = 1; k <= playCount; k++) {
+        int idx = (fromIdx + step * k) % playCount;
+        if (idx < 0) idx += playCount;
+        if (!playList[idx].is_dir) return idx;
     }
     return -1;
 }
@@ -507,8 +553,8 @@ int find_next_song_index(int fromIdx, int step) {
 int find_random_song_index(int currentIdx) {
     int songIndices[MAX_FILES];
     int count = 0;
-    for (int i = 0; i < fileCount; i++) {
-        if (!fileList[i].is_dir) songIndices[count++] = i;
+    for (int i = 0; i < playCount; i++) {
+        if (!playList[i].is_dir) songIndices[count++] = i;
     }
     if (count == 0) return -1;
     if (count == 1) return songIndices[0];
@@ -525,14 +571,75 @@ int find_random_song_index(int currentIdx) {
     return pick;
 }
 
-void play_track_by_index(int idx, TransitionDir dir) {
-    if (idx < 0 || idx >= fileCount || fileList[idx].is_dir) return;
-    selectedFile = idx;
-    if (selectedFile < scrollOffset) scrollOffset = selectedFile;
-    if (selectedFile >= scrollOffset + CFG_LIST_VISIBLE_ROWS) scrollOffset = selectedFile - (CFG_LIST_VISIBLE_ROWS - 1);
-    if (scrollOffset < 0) scrollOffset = 0;
+void sync_playlist_from_browser(const char* targetSongName, int* outPlayIdx) {
+    playCount = 0;
+    snprintf(playDir, sizeof(playDir), "%s", currentDir);
+    for (int i = 0; i < allFileCount && playCount < MAX_FILES; i++) {
+        if (!allFileList[i].is_dir) {
+            playList[playCount++] = allFileList[i];
+        }
+    }
+    for (int s = 0; s < 4; s++) slotSongIdx[s] = -1;
+    peekNext2SongIdx = -1;
+    peekPrev2SongIdx = -1;
+    deferredNextCoverIdx = -1;
+    deferredPrevCoverIdx = -1;
+    deferredNext2CoverIdx = -1;
+    deferredPrev2CoverIdx = -1;
+    upcomingShuffleIdx = -1;
+    cachedNextIdx = -2;
 
-    char fp[1024];
-    snprintf(fp, sizeof(fp), "%s/%s", currentDir, fileList[selectedFile].name);
-    start_playback(fp, fileList[selectedFile].name, dir);
+    int found = -1;
+    if (targetSongName && targetSongName[0] != '\0') {
+        for (int i = 0; i < playCount; i++) {
+            if (strcmp(playList[i].name, targetSongName) == 0) {
+                found = i;
+                break;
+            }
+        }
+    }
+    if (outPlayIdx) *outPlayIdx = found;
+}
+
+void play_track_by_index(int idx, TransitionDir dir) {
+    if (idx < 0 || idx >= playCount || playList[idx].is_dir) return;
+    savedResumePos = 0.0f;
+
+    if (strcmp(currentDir, playDir) == 0) {
+        for (int i = 0; i < fileCount; i++) {
+            if (!fileList[i].is_dir && strcmp(fileList[i].name, playList[idx].name) == 0) {
+                selectedFile = i;
+                if (selectedFile < scrollOffset) scrollOffset = selectedFile;
+                if (selectedFile >= scrollOffset + CFG_LIST_VISIBLE_ROWS) scrollOffset = selectedFile - (CFG_LIST_VISIBLE_ROWS - 1);
+                if (scrollOffset < 0) scrollOffset = 0;
+                break;
+            }
+        }
+    }
+
+    char fp[1280];
+    join_dir_path(fp, sizeof(fp), playDir, playList[idx].name);
+    start_playback(fp, playList[idx].name, idx, dir);
+}
+
+void play_from_browser_index(int browserIdx) {
+    if (browserIdx < 0 || browserIdx >= fileCount || fileList[browserIdx].is_dir) return;
+    const char* name = fileList[browserIdx].name;
+
+    if (strcmp(currentDir, playDir) == 0 && playCount > 0) {
+        for (int i = 0; i < playCount; i++) {
+            if (strcmp(playList[i].name, name) == 0) {
+                TransitionDir pickDir = (playingFileIdx >= 0 && i < playingFileIdx) ? TRANS_PREV : TRANS_NEXT;
+                play_track_by_index(i, pickDir);
+                return;
+            }
+        }
+    }
+
+    int newIdx = -1;
+    sync_playlist_from_browser(name, &newIdx);
+    playingFileIdx = -1;
+    if (newIdx >= 0) {
+        play_track_by_index(newIdx, TRANS_NONE);
+    }
 }

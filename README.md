@@ -61,8 +61,8 @@ Do u see her,,,? she's my daughter **Agustina!**,,, do u like her? no? well, you
 - `sdmc:/3ds/MCMP/mods/` — uhh mods.
 - `sdmc:/3ds/MCMP/cache/` — cached cover thumbnails so Old 3DS doesn't die
 - `sdmc:/3ds/MCMP/state.cfg` — remembers ur last song, folder, volumes & toggles!
-- `sdmc:/3ds/MusicPlayer/lastfm.cfg` — Last.FM acc
-- `sdmc:/3ds/MusicPlayer/lfm_queue.txt` — Last.FM history when u are without wifi,,,
+- `sdmc:/3ds/MCMP/lastfm.cfg` — Last.FM acc
+- `sdmc:/3ds/MCMP/lfm_queue.txt` — Last.FM history when u are without wifi,,,
 
 ---
 
@@ -98,3 +98,7 @@ make clean
 - **devkitPro / libctru / citro2d / citro3d** ([devkitPro/libctru](https://github.com/devkitPro/libctru), [devkitPro/citro2d](https://github.com/devkitPro/citro2d), [devkitPro/citro3d](https://github.com/devkitPro/citro3d)) — 3DS homebrew magic annd rendering
 - **Tremor (`ivorbisfile`)**, **opusfile** & **libogg** ([xiph/tremor](https://github.com/xiph/tremor), [xiph/opusfile](https://github.com/xiph/opusfile), [xiph/ogg](https://github.com/xiph/ogg)) — OGG and Opus stuff,,,,
 - **bannertool** & **makerom** ([carstene1ns/3ds-bannertool](https://github.com/carstene1ns/3ds-bannertool), [3DSGuy/Project_CTR](https://github.com/3DSGuy/Project_CTR)) — for making the `.cia`aaaand banners!
+
+---
+
+**(this is a project that took me months of effort! so please dont use it for any kind of ai training or any of that shit, ok? ok! thanks!)**

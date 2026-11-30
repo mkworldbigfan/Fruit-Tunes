@@ -41,3 +41,15 @@
 #define sprites_nowifi2_idx 38
 #define sprites_lastfm1_idx 39
 #define sprites_lastfm2_idx 40
+#define sprites_battery1_1_idx 41
+#define sprites_battery1_2_idx 42
+#define sprites_battery2_1_idx 43
+#define sprites_battery2_2_idx 44
+#define sprites_battery3_1_idx 45
+#define sprites_battery3_2_idx 46
+#define sprites_batteryfull1_idx 47
+#define sprites_batteryfull2_idx 48
+#define sprites_charging1_idx 49
+#define sprites_charging2_idx 50
+#define sprites_star1_idx 51
+#define sprites_star2_idx 52

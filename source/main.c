@@ -32,7 +32,7 @@ volatile bool audioStreamEOF = false;
 volatile bool trackFinished = false;
 
 #define MAX_PENDING_BEATS 64
-#define OSF_LEN 768
+#define OSF_LEN 1024
 float pendingBeatTimes[MAX_PENDING_BEATS];
 volatile int beatQueueHead = 0;
 volatile int beatQueueTail = 0;
@@ -44,6 +44,8 @@ float beatAvgEnergy = 0.015f;
 float lastDetectedBeatTime = -1.0f;
 float nextVisualBeatTime = 0.0f;
 bool visualBeatLocked = false;
+bool visualPhaseLocked = false;
+int visualOffbeatStreak = 0;
 bool beatSideToggle = false;
 bool hasTrackBpmTag = false;
 float osfBuf[OSF_LEN];
@@ -99,6 +101,7 @@ float volumeLimEnv = 0.0f;
 bool headphonesConnected = false;
 int headphonePollCounter = 15;
 bool bottomWaveThingyMode = false;
+bool lrControlsLocked = false;
 int deferredPrevCoverIdx = -1;
 int deferredNextCoverIdx = -1;
 bool coverCacheDirReady = false; 
@@ -135,6 +138,8 @@ bool   lastfm_has_session       = false;
 bool   lastfm_scrobbled_track   = false;
 float  lastfm_played_seconds    = 0.0f;
 u32    lastfm_track_start_ts    = 0;
+s32    lastfm_utc_offset        = 0;
+bool   lastfm_has_utc_offset    = false;
 LightLock lastfmLock;
 
 uint8_t lfm_qrcode[qrcodegen_BUFFER_LEN_FOR_VERSION(10)];
@@ -155,6 +160,10 @@ int fileCount = 0;
 int selectedFile = 0;
 int scrollOffset = 0;
 char currentDir[1024] = "sdmc:/music";
+FileEntry playList[MAX_FILES];
+int playCount = 0;
+char playDir[1024] = "";
+float savedResumePos = 0.0f;
 char searchFilter[64] = "";
 float uiElapsedTime = 0.0f;
 
@@ -219,9 +228,13 @@ float longBreakFocus = 0.0f;
 float idleDimFocus = 0.0f;
 float idleTimer = 0.0f;
 float repeatFade = 0.0f;
+float lyricsViewMix = 0.0f;
 float speakerVolumeGain = 1.0f;
 float headphoneVolumeGain = 1.0f;
 bool prevHeadphonesConnected = false;
+float gustinaSquashTime = 0.0f;
+u8 batteryLevel = 5;
+bool batteryCharging = false;
 static bool appStateDirty = false;
 static float appStateSaveTimer = 0.0f;
 
@@ -231,29 +244,38 @@ void mark_app_state_dirty(void) {
 
 void save_app_state(void) {
     mkdir("sdmc:/3ds", 0777);
-    mkdir("sdmc:/3ds/MCMP", 0777);
-    FILE* f = fopen("sdmc:/3ds/MCMP/state.cfg", "w");
+    mkdir(APP_DATA_DIR, 0777);
+    FILE* f = fopen(STATE_CFG_PATH, "w");
     if (!f) return;
+    const char* saveDir = currentDir;
     const char* songName = "";
-    if (playingFileIdx >= 0 && playingFileIdx < fileCount && !fileList[playingFileIdx].is_dir) {
-        songName = fileList[playingFileIdx].name;
+    float savePos = 0.0f;
+    if (playDir[0] != '\0' && playingFileIdx >= 0 && playingFileIdx < playCount && !playList[playingFileIdx].is_dir) {
+        saveDir = playDir;
+        songName = playList[playingFileIdx].name;
+        savePos = (songTime > 0.0f) ? songTime : 0.0f;
     } else if (selectedFile >= 0 && selectedFile < fileCount && !fileList[selectedFile].is_dir) {
         songName = fileList[selectedFile].name;
     }
-    fprintf(f, "dir=%s\n", currentDir);
+    fprintf(f, "dir=%s\n", saveDir);
     fprintf(f, "song=%s\n", songName);
+    fprintf(f, "pos=%.2f\n", savePos);
     fprintf(f, "spk_vol=%.2f\n", speakerVolumeGain);
     fprintf(f, "hp_vol=%.2f\n", headphoneVolumeGain);
     fprintf(f, "repeat=%d\n", repeatEnabled ? 1 : 0);
     fprintf(f, "shuffle=%d\n", shuffleEnabled ? 1 : 0);
     fprintf(f, "lyrics=%d\n", lyricsEnabled ? 1 : 0);
+    if (lastfm_has_utc_offset) {
+        fprintf(f, "utc_off=%ld\n", (long)lastfm_utc_offset);
+    }
     fclose(f);
     appStateDirty = false;
 }
 
-static void load_app_state(char* outLastSong, size_t outSize) {
+static void load_app_state(char* outLastSong, size_t outSize, float* outPos) {
     if (outLastSong && outSize > 0) outLastSong[0] = '\0';
-    FILE* f = fopen("sdmc:/3ds/MCMP/state.cfg", "r");
+    if (outPos) *outPos = 0.0f;
+    FILE* f = fopen(STATE_CFG_PATH, "r");
     if (!f) return;
     char line[1280];
     while (fgets(line, sizeof(line), f)) {
@@ -263,22 +285,31 @@ static void load_app_state(char* outLastSong, size_t outSize) {
             DIR* d = opendir(line + 4);
             if (d) {
                 closedir(d);
-                snprintf(currentDir, sizeof(currentDir), "%s", line + 4);
+                snprintf(currentDir, sizeof(currentDir), "%.*s", (int)(sizeof(currentDir) - 1), line + 4);
             }
         } else if (strncmp(line, "song=", 5) == 0 && outLastSong && outSize > 0) {
-            snprintf(outLastSong, outSize, "%s", line + 5);
+            snprintf(outLastSong, outSize, "%.*s", (int)(outSize - 1), line + 5);
+        } else if (strncmp(line, "pos=", 4) == 0 && outPos) {
+            float p = strtof(line + 4, NULL);
+            if (p >= 0.0f) *outPos = p;
         } else if (strncmp(line, "spk_vol=", 8) == 0) {
             float v = strtof(line + 8, NULL);
             if (v >= 0.10f && v <= 1.0f) speakerVolumeGain = v;
         } else if (strncmp(line, "hp_vol=", 7) == 0) {
             float v = strtof(line + 7, NULL);
-            if (v >= 0.10f && v <= 5.0f) headphoneVolumeGain = v;
+            if (v >= 0.10f) headphoneVolumeGain = (v > 2.5f) ? 2.5f : v;
         } else if (strncmp(line, "repeat=", 7) == 0) {
             repeatEnabled = (atoi(line + 7) != 0);
         } else if (strncmp(line, "shuffle=", 8) == 0) {
             shuffleEnabled = (atoi(line + 8) != 0);
         } else if (strncmp(line, "lyrics=", 7) == 0) {
             lyricsEnabled = (atoi(line + 7) != 0);
+        } else if (strncmp(line, "utc_off=", 8) == 0) {
+            long off = atol(line + 8);
+            if (off >= -54000 && off <= 54000) {
+                lastfm_utc_offset = (s32)off;
+                lastfm_has_utc_offset = true;
+            }
         }
     }
     fclose(f);
@@ -331,11 +362,192 @@ static void app_apt_hook(APT_HookType hook, void* param) {
     }
 }
 
+static int lrHoldBtn = 0;
+static float lrHoldTime = 0.0f;
+static float lrVolRepeatTimer = 0.0f;
+static bool lrHoldDidVol = false;
+static int lrTapBtn = 0;
+static int lrTapCount = 0;
+static float lrTapTimer = 0.0f;
+
+static void adjust_volume_step(float delta) {
+    float maxVolGain = headphonesConnected ? 2.5f : 1.0f;
+    volumeGain += delta;
+    if (volumeGain < 0.10f) volumeGain = 0.10f;
+    if (volumeGain > maxVolGain) volumeGain = maxVolGain;
+    if (headphonesConnected) headphoneVolumeGain = volumeGain;
+    else speakerVolumeGain = volumeGain;
+    appStateDirty = true;
+}
+
+static void trigger_play_pause(u64* lastTickPtr) {
+    if (isPlaying) {
+        isPaused = !isPaused;
+        ndspChnSetPaused(AUDIO_CHANNEL, isPaused);
+        appStateDirty = true;
+    } else if (playCount > 0) {
+        int startIdx = (playingFileIdx >= 0 && playingFileIdx < playCount) ? playingFileIdx : 0;
+        float resumePos = savedResumePos;
+        savedResumePos = 0.0f;
+        play_track_by_index(startIdx, TRANS_NONE);
+        if (resumePos > 0.5f && (songDuration <= 0.0f || resumePos < songDuration - 0.5f)) {
+            seek_current_track(resumePos);
+        }
+        if (lastTickPtr) *lastTickPtr = osGetTime();
+    } else if (fileCount > 0) {
+        for (int i = 0; i < fileCount; i++) {
+            if (!fileList[i].is_dir) {
+                play_from_browser_index(i);
+                if (lastTickPtr) *lastTickPtr = osGetTime();
+                break;
+            }
+        }
+    }
+}
+
+static void trigger_prev_track(u64* lastTickPtr) {
+    if (isPlaying && songTime > 3.0f) {
+        seek_current_track(0.0f);
+        if (lastTickPtr) *lastTickPtr = osGetTime();
+        return;
+    }
+    int curIdx = (playingFileIdx >= 0 && playingFileIdx < playCount) ? playingFileIdx : 0;
+    int prevSong = find_next_song_index(curIdx, -1);
+    if (prevSong >= 0) {
+        play_track_by_index(prevSong, TRANS_PREV);
+        cachedNextIdx = -2;
+        if (lastTickPtr) *lastTickPtr = osGetTime();
+    }
+}
+
+static void trigger_next_track(u64* lastTickPtr) {
+    int curIdx = (playingFileIdx >= 0 && playingFileIdx < playCount) ? playingFileIdx : 0;
+    int nextSong = -1;
+    if (shuffleEnabled) {
+        nextSong = (upcomingShuffleIdx >= 0 && upcomingShuffleIdx < playCount && !playList[upcomingShuffleIdx].is_dir)
+                   ? upcomingShuffleIdx : find_random_song_index(curIdx);
+        upcomingShuffleIdx = -1;
+    } else {
+        nextSong = find_next_song_index(curIdx, 1);
+    }
+    if (nextSong >= 0) {
+        play_track_by_index(nextSong, TRANS_NEXT);
+        cachedNextIdx = -2;
+        if (lastTickPtr) *lastTickPtr = osGetTime();
+    }
+}
+
+static void reset_lr_controls(void) {
+    lrHoldBtn = 0;
+    lrHoldTime = 0.0f;
+    lrVolRepeatTimer = 0.0f;
+    lrHoldDidVol = false;
+    lrTapBtn = 0;
+    lrTapCount = 0;
+    lrTapTimer = 0.0f;
+}
+
+static void process_lr_controls(u32 kDown, u32 kHeld, float dt, u64* lastTickPtr) {
+    if (lrHoldBtn == 0) {
+        if (kDown & KEY_R) {
+            lrHoldBtn = 1;
+            lrHoldTime = 0.0f;
+            lrVolRepeatTimer = 0.0f;
+            lrHoldDidVol = false;
+        } else if (kDown & KEY_L) {
+            lrHoldBtn = -1;
+            lrHoldTime = 0.0f;
+            lrVolRepeatTimer = 0.0f;
+            lrHoldDidVol = false;
+        }
+    }
+
+    if (lrHoldBtn != 0) {
+        bool stillHeld = (lrHoldBtn > 0) ? ((kHeld & KEY_R) != 0) : ((kHeld & KEY_L) != 0);
+        if (stillHeld) {
+            lrHoldTime += dt;
+            if (lrHoldTime >= 0.35f) {
+                if (!lrHoldDidVol) {
+                    lrHoldDidVol = true;
+                    lrTapCount = 0;
+                    lrTapTimer = 0.0f;
+                    lrTapBtn = 0;
+                    lrVolRepeatTimer = 0.0f;
+                    if (!lrControlsLocked) {
+                        adjust_volume_step((float)lrHoldBtn * 0.10f);
+                    }
+                } else {
+                    lrVolRepeatTimer += dt;
+                    while (lrVolRepeatTimer >= 0.05f) {
+                        lrVolRepeatTimer -= 0.05f;
+                        if (!lrControlsLocked) {
+                            adjust_volume_step((float)lrHoldBtn * 0.05f);
+                        }
+                    }
+                }
+            }
+        } else {
+            if (!lrHoldDidVol) {
+                if (lrTapCount > 0 && lrTapBtn != lrHoldBtn) {
+                    lrTapCount = 1;
+                    lrTapBtn = lrHoldBtn;
+                } else {
+                    lrTapCount++;
+                    lrTapBtn = lrHoldBtn;
+                }
+                lrTapTimer = 0.0f;
+                if (lrTapCount >= 3) {
+                    lrControlsLocked = !lrControlsLocked;
+                    lrTapCount = 0;
+                    lrTapTimer = 0.0f;
+                    lrTapBtn = 0;
+                }
+            }
+            lrHoldBtn = 0;
+            lrHoldTime = 0.0f;
+            lrVolRepeatTimer = 0.0f;
+            lrHoldDidVol = false;
+        }
+    }
+
+    if (lrTapCount > 0 && lrHoldBtn == 0) {
+        lrTapTimer += dt;
+        if (lrTapTimer >= 0.32f) {
+            if (!lrControlsLocked) {
+                if (lrTapCount == 1) {
+                    trigger_play_pause(lastTickPtr);
+                } else if (lrTapCount == 2) {
+                    if (lrTapBtn > 0) trigger_next_track(lastTickPtr);
+                    else trigger_prev_track(lastTickPtr);
+                }
+            }
+            lrTapCount = 0;
+            lrTapTimer = 0.0f;
+            lrTapBtn = 0;
+        }
+    }
+}
+
 static void toggle_3ds_screens_pls(bool on) {
     if (R_SUCCEEDED(gspLcdInit())) {
         if (on) GSPLCD_PowerOnBacklight(GSPLCD_SCREEN_BOTH);
         else    GSPLCD_PowerOffBacklight(GSPLCD_SCREEN_BOTH);
         gspLcdExit();
+    }
+}
+
+static void poll_battery_status(bool hasPtmu) {
+    if (!hasPtmu) return;
+    u8 lvl = 5;
+    if (R_SUCCEEDED(PTMU_GetBatteryLevel(&lvl))) {
+        batteryLevel = lvl;
+    }
+    u8 chg = 0;
+    bool adapter = false;
+    bool gotChg = R_SUCCEEDED(PTMU_GetBatteryChargeState(&chg));
+    bool gotAdp = R_SUCCEEDED(PTMU_GetAdapterState(&adapter));
+    if (gotChg || gotAdp) {
+        batteryCharging = (adapter || chg != 0);
     }
 }
 
@@ -366,6 +578,9 @@ int main(int argc, char** argv) {
     bool isShellClosed = false;
     int shellPollCounter = 0;
     int wifiPollCounter = 60;
+    int batteryPollCounter = 0;
+    srand((unsigned int)osGetTime());
+    poll_battery_status(hasPtmu);
 
     romfsInit();
     gfxInitDefault();
@@ -411,7 +626,10 @@ int main(int argc, char** argv) {
     }
 
     ndspSetOutputMode(NDSP_OUTPUT_STEREO);
+    ndspSetClippingMode(NDSP_CLIP_NORMAL);
+    ndspSetMasterVol(1.0f);
     init_pause_bgm();
+    init_squash_sfx();
     step_loading_splash(&loadingAnimTime, 2);
 
     for (int i = 0; i < NUM_WAVE_BUFS; i++) {
@@ -429,7 +647,8 @@ int main(int argc, char** argv) {
     lyricsThread = threadCreate(fnf_lyrics_slave, NULL, 16 * 1024, 0x3A, -1, false);
 
     char lastSongName[512] = "";
-    load_app_state(lastSongName, sizeof(lastSongName));
+    float restoredPos = 0.0f;
+    load_app_state(lastSongName, sizeof(lastSongName), &restoredPos);
     repeatFade = repeatEnabled ? 1.0f : 0.0f;
     {
         bool hp = false;
@@ -441,9 +660,16 @@ int main(int argc, char** argv) {
     }
 
     load_directory(currentDir);
-    if (lastSongName[0] != '\0') {
+    int initPlayIdx = -1;
+    sync_playlist_from_browser(lastSongName, &initPlayIdx);
+    bool matchedSavedSong = (initPlayIdx >= 0);
+    if (initPlayIdx < 0 && playCount > 0) {
+        initPlayIdx = 0;
+    }
+    if (initPlayIdx >= 0 && initPlayIdx < playCount) {
+        playingFileIdx = initPlayIdx;
         for (int i = 0; i < fileCount; i++) {
-            if (!fileList[i].is_dir && strcmp(fileList[i].name, lastSongName) == 0) {
+            if (!fileList[i].is_dir && strcmp(fileList[i].name, playList[initPlayIdx].name) == 0) {
                 selectedFile = i;
                 if (selectedFile >= CFG_LIST_VISIBLE_ROWS) {
                     scrollOffset = selectedFile - (CFG_LIST_VISIBLE_ROWS / 2);
@@ -452,6 +678,17 @@ int main(int argc, char** argv) {
                     if (scrollOffset < 0) scrollOffset = 0;
                 }
                 break;
+            }
+        }
+        char previewPath[1280];
+        join_dir_path(previewPath, sizeof(previewPath), playDir, playList[initPlayIdx].name);
+        preload_track_preview(previewPath, playList[initPlayIdx].name);
+        if (matchedSavedSong && restoredPos > 0.0f) {
+            float maxPos = (songDuration > 1.0f) ? (songDuration - 0.5f) : 0.0f;
+            if (maxPos > 0.0f) {
+                if (restoredPos > maxPos) restoredPos = maxPos;
+                songTime = restoredPos;
+                savedResumePos = restoredPos;
             }
         }
     }
@@ -515,15 +752,16 @@ int main(int argc, char** argv) {
 
         if (trackFinished) {
             trackFinished = false;
+            int curIdx = (playingFileIdx >= 0 && playingFileIdx < playCount) ? playingFileIdx : 0;
             if (repeatEnabled) {
-                play_track_by_index(selectedFile, TRANS_NONE);
+                play_track_by_index(curIdx, TRANS_NONE);
             } else if (shuffleEnabled) {
-                int rIdx = (upcomingShuffleIdx >= 0 && upcomingShuffleIdx < fileCount && !fileList[upcomingShuffleIdx].is_dir)
-                           ? upcomingShuffleIdx : find_random_song_index(selectedFile);
+                int rIdx = (upcomingShuffleIdx >= 0 && upcomingShuffleIdx < playCount && !playList[upcomingShuffleIdx].is_dir)
+                           ? upcomingShuffleIdx : find_random_song_index(curIdx);
                 upcomingShuffleIdx = -1;
                 if (rIdx >= 0) play_track_by_index(rIdx, TRANS_NEXT);
             } else {
-                int nIdx = find_next_song_index(selectedFile, 1);
+                int nIdx = find_next_song_index(curIdx, 1);
                 if (nIdx >= 0) play_track_by_index(nIdx, TRANS_NEXT);
             }
             cachedNextIdx = -2;
@@ -531,9 +769,34 @@ int main(int argc, char** argv) {
         }
 
         if (isShellClosed) {
+            u64 currentTick = osGetTime();
+            float dt = (float)(currentTick - lastTick) / 1000.0f;
+            lastTick = currentTick;
+            if (dt > 0.05f) dt = 0.05f;
+            if (isPlaying && !isPaused && currentSampleRate > 0) {
+                songTime = (float)((double)samplesCompleted / (double)currentSampleRate);
+                if (songDuration > 0.0f && songTime > songDuration) songTime = songDuration;
+            }
+            update_pause_bgm(dt);
+            hidScanInput();
+            u32 kDown = hidKeysDown();
+            u32 kHeld = hidKeysHeld();
+            process_lr_controls(kDown, kHeld, dt, &lastTick);
+            if (appStateDirty) {
+                appStateSaveTimer += dt;
+                if (appStateSaveTimer >= 2.0f) {
+                    appStateSaveTimer = 0.0f;
+                    save_app_state();
+                }
+            }
             update_audio_stream_fallback();
-            svcSleepThread(25 * 1000 * 1000LL);
+            svcSleepThread(16 * 1000 * 1000LL);
             continue;
+        }
+
+        if (hasPtmu && ++batteryPollCounter >= 60) {
+            batteryPollCounter = 0;
+            poll_battery_status(hasPtmu);
         }
 
         if (hasAcService && ++wifiPollCounter >= 60) {
@@ -560,8 +823,17 @@ int main(int argc, char** argv) {
         if (dt > 0.05f) dt = 0.05f;
         uiElapsedTime += dt;
         update_pause_bgm(dt);
+        update_touch_stars(dt);
+        if (gustinaSquashTime > 0.0f) {
+            gustinaSquashTime += dt;
+            if (gustinaSquashTime >= 0.20f) gustinaSquashTime = 0.0f;
+        }
+        if ((kDown & KEY_TOUCH) && (touch.px != 0 || touch.py != 0)) {
+            spawn_touch_stars((float)touch.px, (float)touch.py);
+        }
 
-        if (kDown != 0 || kHeld != 0 || touch.px != 0 || touch.py != 0 || !isPlaying || g_lastfm_login_active || bottomScreenMode != 0) {
+        u32 idleMask = ~(u32)(KEY_L | KEY_R);
+        if ((kDown & idleMask) != 0 || (kHeld & idleMask) != 0 || touch.px != 0 || touch.py != 0 || !isPlaying || g_lastfm_login_active || bottomScreenMode != 0) {
             idleTimer = 0.0f;
         } else {
             idleTimer += dt;
@@ -640,20 +912,33 @@ int main(int argc, char** argv) {
                 if (bt > songTime) break;
                 beatQueueHead = (beatQueueHead + 1) % MAX_PENDING_BEATS;
 
-                if (!visualBeatLocked) {
+                if (!visualPhaseLocked) {
                     nextVisualBeatTime = bt;
                     visualBeatLocked = true;
+                    visualPhaseLocked = true;
+                    visualOffbeatStreak = 0;
                 } else {
                     float err = bt - nextVisualBeatTime;
                     while (err > beatPeriod * 0.5f) err -= beatPeriod;
                     while (err < -beatPeriod * 0.5f) err += beatPeriod;
-                    if (fabsf(err) < beatPeriod * 0.30f) {
-                        nextVisualBeatTime += err * 0.25f;
+                    float aerr = fabsf(err);
+                    if (aerr < beatPeriod * 0.25f) {
+                        nextVisualBeatTime += err * 0.30f;
+                        visualOffbeatStreak = 0;
+                    } else if (aerr < beatPeriod * 0.42f) {
+                        nextVisualBeatTime += err * 0.15f;
+                        visualOffbeatStreak++;
+                    } else {
+                        visualOffbeatStreak++;
+                    }
+                    if (visualOffbeatStreak >= 3) {
+                        nextVisualBeatTime = bt;
+                        visualOffbeatStreak = 0;
                     }
                 }
             }
 
-            if (!visualBeatLocked && songTime >= 0.35f) {
+            if (!visualBeatLocked && songTime >= 0.45f) {
                 nextVisualBeatTime = songTime;
                 visualBeatLocked = true;
             }
@@ -732,6 +1017,19 @@ int main(int argc, char** argv) {
                 repeatFade -= dt * 4.5f;
                 if (repeatFade < rTarget) repeatFade = rTarget;
             }
+            bool hasActiveLyric = (lrcLineCount > 0 && currentLrcIndex >= 0 && lrcLines[currentLrcIndex].text[0] != '\0');
+            bool targetShowLyrics = (lyricsEnabled && hasActiveLyric);
+            if (!hasActiveLyric && lyricsViewMix > 0.5f) {
+                lyricsViewMix = 0.5f;
+            }
+            float lvTarget = targetShowLyrics ? 1.0f : 0.0f;
+            if (lyricsViewMix < lvTarget) {
+                lyricsViewMix += dt * 5.2f;
+                if (lyricsViewMix > lvTarget) lyricsViewMix = lvTarget;
+            } else if (lyricsViewMix > lvTarget) {
+                lyricsViewMix -= dt * 5.2f;
+                if (lyricsViewMix < lvTarget) lyricsViewMix = lvTarget;
+            }
         }
         if (gustinaState == GUSTINA_BOP_LEFT || gustinaState == GUSTINA_BOP_RIGHT) { //shit
             gustinaFrameTimer += dt;
@@ -780,28 +1078,21 @@ int main(int argc, char** argv) {
             listHoldDir = 0;
             listHoldTime = 0.0f;
             listRepeatTimer = 0.0f;
+            reset_lr_controls();
         }
         wheelTouchSprite = sprites_control1_idx; 
         if (bottomScreenMode == 0) {
             int curVolDir = 0;
             int curTrackDir = 0;
 
-            if (kDown & KEY_R) bottomWaveThingyMode = !bottomWaveThingyMode;
+            if (kDown & KEY_SELECT) bottomWaveThingyMode = !bottomWaveThingyMode;
+            process_lr_controls(kDown, kHeld, dt, &lastTick);
 
             if (kHeld & KEY_A) {
                 wheelTouchSprite = sprites_controlPause_idx;
             }
             if (kDown & KEY_A) {
-                if (isPlaying) {
-                    isPaused = !isPaused;
-                    ndspChnSetPaused(AUDIO_CHANNEL, isPaused);
-                } else if (fileCount > 0) {
-                    int startIdx = fileList[selectedFile].is_dir ? find_next_song_index(selectedFile, 1) : selectedFile;
-                    if (startIdx >= 0) {
-                        play_track_by_index(startIdx, TRANS_NONE);
-                        lastTick = osGetTime();
-                    }
-                }
+                trigger_play_pause(&lastTick);
             }
 
             if (kHeld & KEY_DUP) {
@@ -831,7 +1122,7 @@ int main(int argc, char** argv) {
                             lastTick = osGetTime();
                         }
                     }
-                } else {
+                } else if (!(touch.px < 88 && touch.py < 34)) {
                 float wx = CFG_WHEEL_CENTER_X; 
                 float wy = CFG_WHEEL_CENTER_Y;
                 float dx = (float)touch.px - wx;
@@ -842,16 +1133,7 @@ int main(int argc, char** argv) {
                     
                     wheelTouchSprite = sprites_controlPause_idx;
                     if (kDown & KEY_TOUCH) {
-                        if (isPlaying) {
-                            isPaused = !isPaused;
-                            ndspChnSetPaused(AUDIO_CHANNEL, isPaused);
-                        } else if (fileCount > 0) {
-                            int startIdx = fileList[selectedFile].is_dir ? find_next_song_index(selectedFile, 1) : selectedFile;
-                            if (startIdx >= 0) {
-                                play_track_by_index(startIdx, TRANS_NONE);
-                                lastTick = osGetTime();
-                            }
-                        }
+                        trigger_play_pause(&lastTick);
                     }
                 } else if (dist <= CFG_WHEEL_OUTER_RADIUS) {
                     float angle = atan2f(dy, dx) * (180.0f / 3.14159265f);
@@ -878,27 +1160,18 @@ int main(int argc, char** argv) {
                 }
             }
             if (curVolDir != 0) {
-                float maxVolGain = headphonesConnected ? 5.0f : 1.0f;
                 if (volHoldDir != curVolDir) {
                     volHoldDir = curVolDir;
                     volHoldTime = 0.0f;
                     volRepeatTimer = 0.0f;
-                    volumeGain += (float)curVolDir * 0.10f;
-                    if (volumeGain < 0.10f) volumeGain = 0.10f;
-                    if (volumeGain > maxVolGain) volumeGain = maxVolGain;
-                    if (headphonesConnected) headphoneVolumeGain = volumeGain; else speakerVolumeGain = volumeGain;
-                    appStateDirty = true;
+                    adjust_volume_step((float)curVolDir * 0.10f);
                 } else {
                     volHoldTime += dt;
                     if (volHoldTime >= 0.28f) {
                         volRepeatTimer += dt;
                         while (volRepeatTimer >= 0.05f) {
                             volRepeatTimer -= 0.05f;
-                            volumeGain += (float)curVolDir * 0.05f;
-                            if (volumeGain < 0.10f) volumeGain = 0.10f;
-                            if (volumeGain > maxVolGain) volumeGain = maxVolGain;
-                            if (headphonesConnected) headphoneVolumeGain = volumeGain; else speakerVolumeGain = volumeGain;
-                            appStateDirty = true;
+                            adjust_volume_step((float)curVolDir * 0.05f);
                         }
                     }
                 }
@@ -932,25 +1205,9 @@ int main(int argc, char** argv) {
             } else if (trackHoldDir != 0) {
                 if (!trackDidSeek) {
                     if (trackHoldDir < 0) {
-                        int prevSong = find_next_song_index(selectedFile, -1);
-                        if (prevSong >= 0) {
-                            play_track_by_index(prevSong, TRANS_PREV);
-                            lastTick = osGetTime();
-                        }
+                        trigger_prev_track(&lastTick);
                     } else {
-                        int nextSong = -1;
-                        if (shuffleEnabled) {
-                            nextSong = (upcomingShuffleIdx >= 0 && upcomingShuffleIdx < fileCount && !fileList[upcomingShuffleIdx].is_dir)
-                                       ? upcomingShuffleIdx : find_random_song_index(selectedFile);
-                            upcomingShuffleIdx = -1;
-                        } else {
-                            nextSong = find_next_song_index(selectedFile, 1);
-                        }
-                        if (nextSong >= 0) {
-                            play_track_by_index(nextSong, TRANS_NEXT);
-                            cachedNextIdx = -2;
-                            lastTick = osGetTime();
-                        }
+                        trigger_next_track(&lastTick);
                     }
                 }
                 trackHoldDir = 0;
@@ -969,14 +1226,16 @@ int main(int argc, char** argv) {
                     cachedNextIdx = -2;
                 } else if (sqrtf(dxShf * dxShf + dyShf * dyShf) <= CFG_MODE_BTN_HIT_RADIUS) {
                     shuffleEnabled = !shuffleEnabled;
-                    upcomingShuffleIdx = shuffleEnabled ? find_random_song_index(selectedFile) : -1;
+                    int curIdx = (playingFileIdx >= 0 && playingFileIdx < playCount) ? playingFileIdx : 0;
+                    upcomingShuffleIdx = shuffleEnabled ? find_random_song_index(curIdx) : -1;
                     cachedNextIdx = -2;
-                } else if (touch.py < 24 && touch.px < 88) {
+                } else if (touch.py < 18 && touch.px < 88) {
                     bottomScreenMode = 1;
-                } else if (touch.py < 24 && touch.px >= 88 && touch.px < 230) {
-                    lyricsEnabled = !lyricsEnabled;
-                } else if (touch.py < 24 && touch.px >= 230) {
+                    reset_lr_controls();
+                } else if (touch.py >= 18 && touch.py < 34 && touch.px < 88) {
                     bottomWaveThingyMode = !bottomWaveThingyMode;
+                } else if (touch.py < 22 && touch.px >= 88 && touch.px < 195) {
+                    lyricsEnabled = !lyricsEnabled;
                 } else if (!bottomWaveThingyMode && touch.px >= 248 && touch.py >= 195) {
                     if (g_lastfm_login_active) {
                         g_lastfm_login_active = false;
@@ -984,6 +1243,9 @@ int main(int argc, char** argv) {
                     } else {
                         lastfm_open_login();
                     }
+                } else if (!(bottomWaveThingyMode && touch.py >= 198) &&
+                           touch.px >= 175 && touch.px <= 316 && touch.py >= 6 && touch.py <= 236) {
+                    trigger_gustina_squash();
                 }
             }
         } else {
@@ -1035,9 +1297,12 @@ int main(int argc, char** argv) {
             }
 
             bool triggerOpen = (kDown & KEY_A) != 0;
+            bool triggerParent = false;
             if (kDown & KEY_TOUCH) {
                 if (touch.px >= 224 && touch.py <= 30) {
                     open_3ds_keyboard_thingy(&lastTick);
+                } else if (touch.px < 224 && touch.py <= 30) {
+                    triggerParent = true;
                 } else if (touch.px <= 96 && touch.py >= 212) {
                     bottomScreenMode = 0;
                 } else if (touch.px >= (int)CFG_LIST_BOX_X && touch.px <= (int)(CFG_LIST_BOX_X + CFG_LIST_BOX_WIDTH)) {
@@ -1054,6 +1319,8 @@ int main(int argc, char** argv) {
                             }
                         }
                     }
+                } else if (touch.px >= 228 && touch.py > 30 && touch.py <= 216) {
+                    trigger_gustina_squash();
                 }
             }
             if ((kHeld & KEY_TOUCH) && fileCount > CFG_LIST_VISIBLE_ROWS) {
@@ -1071,32 +1338,37 @@ int main(int argc, char** argv) {
                     if (selectedFile >= scrollOffset + CFG_LIST_VISIBLE_ROWS) selectedFile = scrollOffset + CFG_LIST_VISIBLE_ROWS - 1;
                 }
             }
-            if (triggerOpen && fileCount > 0) {
+            if (triggerOpen && fileCount > 0 && selectedFile >= 0 && selectedFile < fileCount) {
                 if (fileList[selectedFile].is_dir) {
                     if (strcmp(fileList[selectedFile].name, "..") == 0) {
-                        char* s = strrchr(currentDir, '/');
-                        if (s && s != currentDir + 5) *s = '\0';
-                        else strcpy(currentDir, "sdmc:/");
+                        go_parent_directory();
                     } else {
-                        char temp[1024];
-                        if (strcmp(currentDir, "sdmc:/") == 0) snprintf(temp, sizeof(temp), "sdmc:/%s", fileList[selectedFile].name);
-                        else snprintf(temp, sizeof(temp), "%s/%s", currentDir, fileList[selectedFile].name);
-                        strncpy(currentDir, temp, sizeof(currentDir)-1);
-                        currentDir[sizeof(currentDir)-1] = '\0';
+                        char temp[1280];
+                        join_dir_path(temp, sizeof(temp), currentDir, fileList[selectedFile].name);
+                        snprintf(currentDir, sizeof(currentDir), "%.*s", (int)(sizeof(currentDir) - 1), temp);
+                        load_directory(currentDir);
                     }
-                    load_directory(currentDir);
-                    playingFileIdx = -1;
-                    coverScrollCount = 0;
-                    refresh_the_3_covers();
                 } else {
-                    TransitionDir pickDir = (playingFileIdx >= 0 && selectedFile < playingFileIdx) ? TRANS_PREV : TRANS_NEXT;
-                    play_track_by_index(selectedFile, pickDir);
+                    play_from_browser_index(selectedFile);
                     lastTick = osGetTime();
                     bottomScreenMode = 0;
                 }
             }
+            if (triggerParent) {
+                if (searchFilter[0] != '\0') {
+                    searchFilter[0] = '\0';
+                    apply_file_filter();
+                } else {
+                    go_parent_directory();
+                }
+            }
             if (kDown & KEY_B) {
-                bottomScreenMode = 0;
+                if (searchFilter[0] != '\0') {
+                    searchFilter[0] = '\0';
+                    apply_file_filter();
+                } else if (!go_parent_directory()) {
+                    bottomScreenMode = 0;
+                }
             }
         }
         update_audio_stream_fallback();
@@ -1118,7 +1390,7 @@ int main(int argc, char** argv) {
                     int p = lastfm_poll_qr_auth();
                     if (p < 0) {
                         snprintf(g_lastfm_login_status, sizeof(g_lastfm_login_status),
-                                 "Error de autorizacion");
+                                 "Auth err");
                     }
                 }
             }
@@ -1143,45 +1415,45 @@ int main(int argc, char** argv) {
             static int deferredCooldown = 0;
             if (deferredCooldown > 0) {
                 deferredCooldown--;
-            } else if (deferredNextCoverIdx >= 0 && deferredNextCoverIdx < fileCount) {
+            } else if (deferredNextCoverIdx >= 0 && deferredNextCoverIdx < playCount) {
                 int idx = deferredNextCoverIdx;
                 deferredNextCoverIdx = -1;
-                if (!fileList[idx].is_dir && (slotSongIdx[slotNext] != idx || !hasCoverNext)) {
-                    static char fpNext[1024];
-                    snprintf(fpNext, sizeof(fpNext), "%s/%s", currentDir, fileList[idx].name);
+                if (!playList[idx].is_dir && (slotSongIdx[slotNext] != idx || !hasCoverNext)) {
+                    static char fpNext[1280];
+                    join_dir_path(fpNext, sizeof(fpNext), playDir, playList[idx].name);
                     load_song_cover_tex(fpNext, &coverTexNext, &hasCoverNext, 255, 60, 180);
                     slotSongIdx[slotNext] = idx;
                     lastTick = osGetTime();
                     deferredCooldown = 4;
                 }
-            } else if (deferredPrevCoverIdx >= 0 && deferredPrevCoverIdx < fileCount) {
+            } else if (deferredPrevCoverIdx >= 0 && deferredPrevCoverIdx < playCount) {
                 int idx = deferredPrevCoverIdx;
                 deferredPrevCoverIdx = -1;
-                if (!fileList[idx].is_dir && (slotSongIdx[slotPrev] != idx || !hasCoverPrev)) {
-                    static char fpPrev[1024];
-                    snprintf(fpPrev, sizeof(fpPrev), "%s/%s", currentDir, fileList[idx].name);
+                if (!playList[idx].is_dir && (slotSongIdx[slotPrev] != idx || !hasCoverPrev)) {
+                    static char fpPrev[1280];
+                    join_dir_path(fpPrev, sizeof(fpPrev), playDir, playList[idx].name);
                     load_song_cover_tex(fpPrev, &coverTexPrev, &hasCoverPrev, 255, 120, 0);
                     slotSongIdx[slotPrev] = idx;
                     lastTick = osGetTime();
                     deferredCooldown = 4;
                 }
-            } else if (deferredNext2CoverIdx >= 0 && deferredNext2CoverIdx < fileCount) {
+            } else if (deferredNext2CoverIdx >= 0 && deferredNext2CoverIdx < playCount) {
                 int idx = deferredNext2CoverIdx;
                 deferredNext2CoverIdx = -1;
-                if (!fileList[idx].is_dir && (peekNext2SongIdx != idx || !hasPeekNext2Tex)) {
-                    static char fpN2[1024];
-                    snprintf(fpN2, sizeof(fpN2), "%s/%s", currentDir, fileList[idx].name);
+                if (!playList[idx].is_dir && (peekNext2SongIdx != idx || !hasPeekNext2Tex)) {
+                    static char fpN2[1280];
+                    join_dir_path(fpN2, sizeof(fpN2), playDir, playList[idx].name);
                     load_song_cover_lowres(fpN2, &coverPeekNext2Tex, &hasPeekNext2Tex, 255, 60, 180);
                     peekNext2SongIdx = idx;
                     lastTick = osGetTime();
                     deferredCooldown = 4;
                 }
-            } else if (deferredPrev2CoverIdx >= 0 && deferredPrev2CoverIdx < fileCount) {
+            } else if (deferredPrev2CoverIdx >= 0 && deferredPrev2CoverIdx < playCount) {
                 int idx = deferredPrev2CoverIdx;
                 deferredPrev2CoverIdx = -1;
-                if (!fileList[idx].is_dir && (peekPrev2SongIdx != idx || !hasPeekPrev2Tex)) {
-                    static char fpP2[1024];
-                    snprintf(fpP2, sizeof(fpP2), "%s/%s", currentDir, fileList[idx].name);
+                if (!playList[idx].is_dir && (peekPrev2SongIdx != idx || !hasPeekPrev2Tex)) {
+                    static char fpP2[1280];
+                    join_dir_path(fpP2, sizeof(fpP2), playDir, playList[idx].name);
                     load_song_cover_lowres(fpP2, &coverPeekPrev2Tex, &hasPeekPrev2Tex, 255, 120, 0);
                     peekPrev2SongIdx = idx;
                     lastTick = osGetTime();
@@ -1238,6 +1510,7 @@ int main(int argc, char** argv) {
         free(pauseBgmBuffer);
         pauseBgmBuffer = NULL;
     }
+    free_squash_sfx();
     if (mp3ReadBuffer) free(mp3ReadBuffer);
 
     for (int s = 0; s < 4; s++) {

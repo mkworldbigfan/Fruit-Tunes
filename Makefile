@@ -89,9 +89,9 @@ all: $(BUILD) $(DEPSDIR)
 	@$(MAKE) --no-print-directory -C $(BUILD) -f $(CURDIR)/Makefile
 	
 cia:
-	@test -f $(TOPDIR)/$(ICON) || { echo "ERROR: falta $(ICON) (PNG de 48x48)"; exit 1; }
-	@test -f $(TOPDIR)/meta/sound.wav || { echo "ERROR: falta meta/sound.wav (WAV PCM 16-bit, max 3 s)"; exit 1; }
-	@test -f $(TOPDIR)/meta/app.rsf || { echo "ERROR: falta meta/app.rsf"; exit 1; }
+	@test -f $(TOPDIR)/$(ICON) || { echo "ERR: missing $(ICON) (48x48 PNG)"; exit 1; }
+	@test -f $(TOPDIR)/meta/sound.wav || { echo "ERR: missing meta/sound.wav (16-bit PCM WAV, max 3s)"; exit 1; }
+	@test -f $(TOPDIR)/meta/app.rsf || { echo "ERR: missing meta/app.rsf"; exit 1; }
 	@rm -f $(OUTPUT).smdh $(BUILD)/banner.bin
 	@$(MAKE) --no-print-directory all
 	@if [ -f $(TOPDIR)/meta/banner.cgfx ]; then \
@@ -99,7 +99,7 @@ cia:
 	else \
 		bannertool makebanner -i $(TOPDIR)/meta/logo.png -a $(TOPDIR)/meta/sound.wav -o $(BUILD)/banner.bin; \
 	fi
-	@test -f $(BUILD)/banner.bin || { echo "ERROR: bannertool no genero banner.bin"; exit 1; }
+	@test -f $(BUILD)/banner.bin || { echo "ERROR: bannertool failed to generate banner.bin"; exit 1; }
 	@makerom -f cia -o $(TOPDIR)/$(TARGET).cia -elf $(TOPDIR)/$(TARGET).elf -rsf $(TOPDIR)/meta/app.rsf -icon $(TOPDIR)/$(TARGET).smdh -banner $(BUILD)/banner.bin
 	@echo built ... $(TARGET).cia
 
@@ -112,7 +112,7 @@ $(DEPSDIR):
 endif
 
 clean:
-	@echo Limpiando proyecto...
+	@echo cleaning build shit...
 	@rm -rf $(BUILD) $(TARGET).3dsx $(TARGET).cia $(OUTPUT).smdh $(TARGET).elf
 
 else

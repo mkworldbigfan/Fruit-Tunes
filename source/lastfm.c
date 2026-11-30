@@ -44,7 +44,7 @@ void lastfm_load_cfg(void) {
 static void lastfm_save_cfg(const char *key, const char *user) {
     //does this exist?
     mkdir("sdmc:/3ds", 0777);
-    mkdir("sdmc:/3ds/MusicPlayer", 0777);
+    mkdir(APP_DATA_DIR, 0777);
     LightLock_Lock(&lastfmLock);
     FILE *f = fopen(LASTFM_CFG_PATH, "w");
     if (f) {
@@ -58,34 +58,68 @@ static void lastfm_save_cfg(const char *key, const char *user) {
 }
 
 static void lastfm_enqueue_scrobble(const char *json_line) {
+    mkdir("sdmc:/3ds", 0777);
+    mkdir(APP_DATA_DIR, 0777);
     LightLock_Lock(&lastfmLock);
     FILE *f = fopen(LASTFM_QUEUE_PATH, "a");
     if (f) { fprintf(f, "%s\n", json_line); fclose(f); }
     LightLock_Unlock(&lastfmLock);
 }
 
-static u32 lastfm_post_json(const char *url, const char *json,
-                             char *outBuf, size_t outSize) {
-    if (!hasHttpcService) return 0;
-    httpcContext ctx;
-    Result rc = httpcOpenContext(&ctx, HTTPC_METHOD_POST, url, 1);
-    if (R_FAILED(rc)) return 0;
-    httpcSetSSLOpt(&ctx, SSLCOPT_DisableVerify);
-    httpcSetKeepAlive(&ctx, HTTPC_KEEPALIVE_DISABLED);
-    httpcAddRequestHeaderField(&ctx, "Content-Type", "application/json");
-    httpcAddRequestHeaderField(&ctx, "User-Agent",   "3DSMusicPlayer/1.0");
-    httpcAddPostDataRaw(&ctx, (const u32*)json, (u32)strlen(json));
-    rc = httpcBeginRequest(&ctx);
-    if (R_FAILED(rc)) { httpcCloseContext(&ctx); return 0; }
-    u32 status = 0;
-    httpcGetResponseStatusCodeTimeout(&ctx, &status, 10000000000ULL);
-    if (outBuf && outSize > 1) {
-        u32 got = 0;
-        httpcDownloadData(&ctx, (u8*)outBuf, (u32)(outSize-1), &got);
-        outBuf[got] = '\0';
+static int64_t days_from_civil(int y, int m, int d) {
+    y -= (m <= 2) ? 1 : 0;
+    int era = (y >= 0 ? y : y - 399) / 400;
+    unsigned yoe = (unsigned)(y - era * 400);
+    unsigned doy = (153 * (unsigned)(m + (m > 2 ? -3 : 9)) + 2) / 5 + (unsigned)d - 1;
+    unsigned doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    return (int64_t)era * 146097 + (int64_t)doe - 719468;
+}
+
+static bool parse_http_date_utc(const char* s, int64_t* outEpoch) {
+    if (!s || !outEpoch) return false;
+    const char* comma = strchr(s, ',');
+    if (comma) s = comma + 1;
+    while (*s == ' ') s++;
+
+    int day = 0, year = 0, hour = 0, min = 0, sec = 0;
+    char monStr[8] = {0};
+    if (sscanf(s, "%d %3s %d %d:%d:%d", &day, monStr, &year, &hour, &min, &sec) != 6) {
+        return false;
     }
-    httpcCloseContext(&ctx);
-    return status;
+
+    static const char* months[12] = {
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun",
+        "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"
+    };
+    int mon = 0;
+    for (int i = 0; i < 12; i++) {
+        if (strncasecmp(monStr, months[i], 3) == 0) { mon = i + 1; break; }
+    }
+    if (mon < 1 || mon > 12 || year < 2010 || year > 2100 || day < 1 || day > 31) return false;
+
+    int64_t days = days_from_civil(year, mon, day);
+    *outEpoch = days * 86400LL + (int64_t)hour * 3600LL + (int64_t)min * 60LL + (int64_t)sec;
+    return true;
+}
+
+void lastfm_update_utc_offset_from_http(httpcContext* ctx) {
+    if (!ctx) return;
+    char dateHdr[64] = {0};
+    if (R_FAILED(httpcGetResponseHeader(ctx, "Date", dateHdr, sizeof(dateHdr)))) return;
+    int64_t serverUtc = 0;
+    if (!parse_http_date_utc(dateHdr, &serverUtc)) return;
+
+    int64_t localNow = (int64_t)time(NULL);
+    int64_t rawOff = serverUtc - localNow;
+    int64_t rounded = ((rawOff >= 0 ? (rawOff + 450LL) : (rawOff - 450LL)) / 900LL) * 900LL;
+    if (rounded < -54000LL || rounded > 54000LL) return;
+
+    s32 newOff = (s32)rounded;
+    if (!lastfm_has_utc_offset || lastfm_utc_offset != newOff) {
+        lastfm_utc_offset = newOff;
+        lastfm_has_utc_offset = true;
+        mark_app_state_dirty();
+    }
 }
 
 static u32 lastfm_get_json(const char *url, char *outBuf, size_t outSize) {
@@ -100,6 +134,7 @@ static u32 lastfm_get_json(const char *url, char *outBuf, size_t outSize) {
     if (R_FAILED(rc)) { httpcCloseContext(&ctx); return 0; }
     u32 status = 0;
     httpcGetResponseStatusCodeTimeout(&ctx, &status, 10000000000ULL);
+    lastfm_update_utc_offset_from_http(&ctx);
     if (outBuf && outSize > 1) {
         u32 got = 0;
         httpcDownloadData(&ctx, (u8*)outBuf, (u32)(outSize - 1), &got);
@@ -253,11 +288,12 @@ void snitch_song_to_lastfm(void) {
     url_encode_str(currentTrackTitle, encTrack, sizeof(encTrack));
     url_encode_str(currentTrackAlbum[0] ? currentTrackAlbum : "", encAlbum, sizeof(encAlbum));
 
+    u32 scrobbleTs = (u32)((int64_t)lastfm_track_start_ts + (int64_t)lastfm_utc_offset);
     char url[1536];
     snprintf(url, sizeof(url),
              "%s/lastfm/scrobble?sk=%s&artist=%s&track=%s&album=%s&timestamp=%lu&duration=%d",
              LASTFM_WORKER_BASE, encSk, encArtist, encTrack, encAlbum,
-             (unsigned long)lastfm_track_start_ts, (int)songDuration);
+             (unsigned long)scrobbleTs, (int)songDuration);
 
     if (!hasHttpcService) {
         lastfm_enqueue_scrobble(url);
@@ -357,22 +393,12 @@ void lastfm_open_login(void) {
     if (!isWifiConnected || !hasHttpcService) {
         lfm_qr_ready = false;
         snprintf(g_lastfm_login_status, sizeof(g_lastfm_login_status),
-                 "Sin conexion Wi-Fi");
+                 "No Wifi!");
         return;
     }
     if (!lastfm_start_qr_auth()) {
         snprintf(g_lastfm_login_status, sizeof(g_lastfm_login_status),
-                 "Error al generar QR");
+                 "QR Err");
     }
-}
-
-static void lastfm_json_escape(const char *src, char *dst, size_t dstSz) {
-    size_t d = 0;
-    for (size_t i = 0; src[i] && d+2 < dstSz; i++) {
-        char c = src[i];
-        if (c == '"' || c == '\\') dst[d++] = '\\';
-        dst[d++] = c;
-    }
-    dst[d] = '\0';
 }
 

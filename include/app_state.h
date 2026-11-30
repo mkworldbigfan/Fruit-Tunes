@@ -1,3 +1,4 @@
+//dont know what to listen? listen to femtanyl! o-or.. rick and morty soundtrack!
 #ifndef APP_STATE_H
 #define APP_STATE_H
 
@@ -79,6 +80,12 @@
 #define CFG_WIFI_ICON_X         298.0f
 #define CFG_WIFI_ICON_Y         16.0f
 #define CFG_WIFI_ICON_SCALE     0.36f
+#define CFG_BATTERY_ICON_X      372.0f
+#define CFG_BATTERY_ICON_Y      31.0f
+#define CFG_BATTERY_ICON_SCALE  0.33f
+#define CFG_CHARGING_ICON_X     355.0f
+#define CFG_CHARGING_ICON_Y     31.0f
+#define CFG_CHARGING_ICON_SCALE 0.22f
 
 #define CFG_TIME_COUNTER_X      276.0f
 #define CFG_TIME_COUNTER_Y      186.0f
@@ -183,12 +190,18 @@
 #define PAUSE_BGM_CHANNEL   1
 #define PAUSE_NUM_BUFS      4
 #define PAUSE_BUF_FRAMES    4096
+#define SQUASH_SFX_CHANNEL  2
+#define SQUASH_SFX_VOICES   6
 
 #define MAX_PENDING_BEATS 64
-#define OSF_LEN 768
+#define OSF_LEN 1024
 
-#define LASTFM_CFG_PATH     "sdmc:/3ds/MusicPlayer/lastfm.cfg"
-#define LASTFM_QUEUE_PATH   "sdmc:/3ds/MusicPlayer/lfm_queue.txt"
+#define APP_DATA_DIR        "sdmc:/3ds/MCMP"
+#define STATE_CFG_PATH      APP_DATA_DIR "/state.cfg"
+#define COVER_CACHE_DIR     APP_DATA_DIR "/cache"
+#define MODS_DIR            APP_DATA_DIR "/mods"
+#define LASTFM_CFG_PATH     APP_DATA_DIR "/lastfm.cfg"
+#define LASTFM_QUEUE_PATH   APP_DATA_DIR "/lfm_queue.txt"
 #define LASTFM_WORKER_BASE  "http://mycoollyricsapi.kirb2109.workers.dev"
 
 #define CFG_LASTFM_BTN_X        282.0f
@@ -276,6 +289,8 @@ extern float beatAvgEnergy;
 extern float lastDetectedBeatTime;
 extern float nextVisualBeatTime;
 extern bool visualBeatLocked;
+extern bool visualPhaseLocked;
+extern int visualOffbeatStreak;
 extern bool beatSideToggle;
 extern bool hasTrackBpmTag;
 extern float osfBuf[OSF_LEN];
@@ -328,6 +343,7 @@ extern float volumeLimEnv;
 extern bool headphonesConnected;
 extern int headphonePollCounter;
 extern bool bottomWaveThingyMode;
+extern bool lrControlsLocked;
 extern int deferredPrevCoverIdx;
 extern int deferredNextCoverIdx;
 extern bool coverCacheDirReady;
@@ -363,6 +379,8 @@ extern bool lastfm_has_session;
 extern bool lastfm_scrobbled_track;
 extern float lastfm_played_seconds;
 extern u32 lastfm_track_start_ts;
+extern s32 lastfm_utc_offset;
+extern bool lastfm_has_utc_offset;
 extern LightLock lastfmLock;
 
 extern uint8_t lfm_qrcode[qrcodegen_BUFFER_LEN_FOR_VERSION(10)];
@@ -382,6 +400,10 @@ extern int fileCount;
 extern int selectedFile;
 extern int scrollOffset;
 extern char currentDir[1024];
+extern FileEntry playList[MAX_FILES];
+extern int playCount;
+extern char playDir[1024];
+extern float savedResumePos;
 extern char searchFilter[64];
 extern float uiElapsedTime;
 
@@ -444,6 +466,7 @@ extern float longBreakFocus;
 extern float idleDimFocus;
 extern float idleTimer;
 extern float repeatFade;
+extern float lyricsViewMix;
 extern float speakerVolumeGain;
 extern float headphoneVolumeGain;
 extern bool prevHeadphonesConnected;
@@ -454,6 +477,9 @@ extern float beatPulseVal;
 extern GustinaState gustinaState;
 extern int gustinaFrame;
 extern float gustinaFrameTimer;
+extern float gustinaSquashTime;
+extern u8 batteryLevel;
+extern bool batteryCharging;
 extern int global10FpsFrame;
 extern float global10FpsTimer;
 extern float bgScrollX;
@@ -506,6 +532,7 @@ void fnf_lyrics_slave(void* arg);
 // i hate lastfm btw
 void draw_qr_code_centered(float cx, float topY);
 void lastfm_load_cfg(void);
+void lastfm_update_utc_offset_from_http(httpcContext* ctx);
 int lastfm_poll_qr_auth(void);
 void tell_lastfm_im_listening(void);
 void snitch_song_to_lastfm(void);
@@ -521,16 +548,24 @@ void do_the_bpm_thingy(const int16_t* pcm, int frames);
 // audio playback stuff
 void ear_destroyer_limiter(int16_t* dest, int frames, float gain);
 void stop_playback(void);
-void start_playback(const char* filePath, const char* fileName, TransitionDir transDirection);
+void preload_track_preview(const char* filePath, const char* fileName);
+void start_playback(const char* filePath, const char* fileName, int playIdx, TransitionDir transDirection);
 void audio_thread_entry(void* arg);
 void update_audio_stream_fallback(void);
 void seek_current_track(float targetSec);
 void init_pause_bgm(void);
 void update_pause_bgm(float dt);
+void init_squash_sfx(void);
+void play_squash_sfx(void);
+void free_squash_sfx(void);
 
 // metadata?
 void apply_file_filter(void);
+void join_dir_path(char* out, size_t outSz, const char* dir, const char* name);
+bool go_parent_directory(void);
 void load_directory(const char* path);
+void sync_playlist_from_browser(const char* targetSongName, int* outPlayIdx);
+void play_from_browser_index(int browserIdx);
 void apply_oggshit_kv(const char* comment, int len,
                       char* outTitle, size_t titleSz,
                       char* outArtist, size_t artistSz,
@@ -548,6 +583,11 @@ void parse_mp3_id3v2_meta_into(FILE* f,
                                char* outAlbum, size_t albumSz,
                                float* outBpm, bool* outHasBpm,
                                long* outAudioOffset, float* outTlenSec);
+void read_track_metadata(const char* filePath, const char* fileName,
+                         char* outTitle, size_t titleSz,
+                         char* outArtist, size_t artistSz,
+                         char* outAlbum, size_t albumSz,
+                         float* outBpm, bool* outHasBpm);
 const char* get_next_song_display(int targetIdx, bool repeating);
 int find_next_song_index(int fromIdx, int step);
 int find_random_song_index(int currentIdx);
@@ -558,5 +598,8 @@ void render_top_screen(void);
 void render_bottom_screen(void);
 void open_3ds_keyboard_thingy(u64* lastTickPtr);
 void load_gustina_mod_slop(void);
+void spawn_touch_stars(float x, float y);
+void update_touch_stars(float dt);
+void trigger_gustina_squash(void);
 
 #endif
