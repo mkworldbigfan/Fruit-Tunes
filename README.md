@@ -17,7 +17,7 @@
   - **WAV**
   - **FLAC (fuck you)**
   - **OGG Vorbis**
-  - **Opus (untested)**
+  - **Opus**
   - **M4A**
   - **AAC**
 
