@@ -76,7 +76,46 @@ static bool is_entry_directory(const char* dirPath, const struct dirent* ent) {
 }
 
 static int compare_entry_names(const void* a, const void* b) {
-    return strcasecmp(((const FileEntry*)a)->name, ((const FileEntry*)b)->name);
+    const unsigned char* s1 = (const unsigned char*)((const FileEntry*)a)->name;
+    const unsigned char* s2 = (const unsigned char*)((const FileEntry*)b)->name;
+
+    bool d1 = (s1[0] >= '0' && s1[0] <= '9');
+    bool d2 = (s2[0] >= '0' && s2[0] <= '9');
+    if (d1 != d2) return d1 ? -1 : 1;
+
+    const unsigned char* p1 = s1;
+    const unsigned char* p2 = s2;
+    while (*p1 && *p2) {
+        if ((*p1 >= '0' && *p1 <= '9') && (*p2 >= '0' && *p2 <= '9')) {
+            const unsigned char* z1 = p1;
+            const unsigned char* z2 = p2;
+            while (*p1 == '0') p1++;
+            while (*p2 == '0') p2++;
+            const unsigned char* n1 = p1;
+            const unsigned char* n2 = p2;
+            while (*p1 >= '0' && *p1 <= '9') p1++;
+            while (*p2 >= '0' && *p2 <= '9') p2++;
+            size_t len1 = (size_t)(p1 - n1);
+            size_t len2 = (size_t)(p2 - n2);
+            if (len1 != len2) return (len1 < len2) ? -1 : 1;
+            for (size_t i = 0; i < len1; i++) {
+                if (n1[i] != n2[i]) return (n1[i] < n2[i]) ? -1 : 1;
+            }
+            size_t full1 = (size_t)(p1 - z1);
+            size_t full2 = (size_t)(p2 - z2);
+            if (full1 != full2) return (full1 < full2) ? -1 : 1;
+        } else {
+            unsigned char c1 = *p1;
+            unsigned char c2 = *p2;
+            if (c1 >= 'A' && c1 <= 'Z') c1 = (unsigned char)(c1 + ('a' - 'A'));
+            if (c2 >= 'A' && c2 <= 'Z') c2 = (unsigned char)(c2 + ('a' - 'A'));
+            if (c1 != c2) return (c1 < c2) ? -1 : 1;
+            p1++;
+            p2++;
+        }
+    }
+    if (*p1 != *p2) return (*p1 < *p2) ? -1 : 1;
+    return strcmp((const char*)s1, (const char*)s2);
 }
 
 //ok
@@ -150,6 +189,9 @@ void load_directory(const char* path) {
         qsort(&allFileList[dirStart], (size_t)(dirEnd - dirStart), sizeof(FileEntry), compare_entry_names);
     }
     scan_directory(currentDir, false);  //then the audios
+    if (allFileCount - dirEnd > 1) {
+        qsort(&allFileList[dirEnd], (size_t)(allFileCount - dirEnd), sizeof(FileEntry), compare_entry_names);
+    }
 
     apply_file_filter();
 }
