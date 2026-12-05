@@ -1,0 +1,61 @@
+{
+  "storeInfo": {
+    "title": "Fruit-Tunes",
+    "author": "harina",
+    "description": "UniStore file for Fruit-Tunes!! (very cool btw)",
+    "url": "https://raw.githubusercontent.com/mkworldbigfan/FruitTunes/main/unistore/mcmp.unistore",
+    "file": "frtn.unistore",
+    "sheetURL": "https://raw.githubusercontent.com/mkworldbigfan/FruitTunes/main/unistore/mcmp.t3x",
+    "sheet": "frtn.t3x",
+    "version": 4,
+    "revision": 1
+  },
+  "storeContent": [
+    {
+      "info": {
+        "title": "Fruit-Tunes!",
+        "author": "harina",
+        "description": "a cool music player for Nintendo 3DS,,,",
+        "category": [
+          "utility"
+        ],
+        "console": [
+          "3DS"
+        ],
+        "icon_index": 0,
+        "sheet_index": 0,
+        "last_updated": "2026-11-30 at 04:40 (UTC)",
+        "license": "gpl-3.0",
+        "version": "latest"
+      },
+      "Install CIA": [
+        {
+          "type": "downloadRelease",
+          "repo": "mkworldbigfan/FruitTunes",
+          "file": "frtn.cia",
+          "output": "sdmc:/frtn.cia",
+          "message": "dwonloading frtn.cia,,,"
+        },
+        {
+          "type": "installCia",
+          "file": "sdmc:/frtn.cia",
+          "message": "instgallin frtn.cia,,,"
+        },
+        {
+          "type": "deleteFile",
+          "file": "sdmc:/frtn.cia",
+          "message": "killing temporary cia,,, (big w)"
+        }
+      ],
+      "Install 3DSX": [
+        {
+          "type": "downloadRelease",
+          "repo": "mkworldbigfan/FruitTunes",
+          "file": "frtn.3dsx",
+          "output": "%3DSX%/frtn.3dsx",
+          "message": "downdloading frtn.3dsx,,,"
+        }
+      ]
+    }
+  ]
+}

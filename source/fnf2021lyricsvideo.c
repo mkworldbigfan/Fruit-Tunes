@@ -1,8 +1,88 @@
 //hello boy what are u doing here
 
 #include "app_state.h"
+#include <ctype.h>
 
-void build_lrc_path(const char* songPath, char* lrcPath, size_t lrcPathSize) {
+char activeLyricsPath[1024] = "";
+
+static void copy_str_safe(char* dst, size_t dstSize, const char* src) {
+    if (!dst || dstSize == 0) return;
+    snprintf(dst, dstSize, "%s", src ? src : "");
+}
+
+static bool is_placeholder_artist_3ds(const char* s) {
+    return (!s || s[0] == '\0' ||
+            strcasecmp(s, "3DS Music Library") == 0 ||
+            strcasecmp(s, "Unknown Artist") == 0 ||
+            strcasecmp(s, "who is this") == 0);
+}
+
+static bool is_placeholder_album_3ds(const char* s) {
+    return (!s || s[0] == '\0' ||
+            strcasecmp(s, "Audio Collection") == 0 ||
+            strcasecmp(s, "Unknown Album") == 0 ||
+            strcasecmp(s, "who is that album") == 0);
+}
+
+static uint64_t fnv64_ci_3ds(const char* s) {
+    uint64_t h = 14695981039346656037ULL;
+    for (size_t i = 0; s && s[i] != '\0'; i++) {
+        unsigned char c = (unsigned char)tolower((unsigned char)s[i]);
+        h ^= (uint64_t)c;
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+void grab_remote_lyrics(const char* title, const char* artist, const char* album, int durSec) {
+    lrcLineCount = 0;
+    currentLrcIndex = -1;
+    lyricScrollPos = -1.0f;
+
+    if (!title || title[0] == '\0') {
+        LightLock_Lock(&lyricsLock);
+        currentTrackGeneration++;
+        downloadedLrcReady = false;
+        hasPendingLyricsJob = false;
+        activeLyricsPath[0] = '\0';
+        LightLock_Unlock(&lyricsLock);
+        return;
+    }
+
+    make_app_dirs();
+    char key[800];
+    snprintf(key, sizeof(key), "lrc-v2|%s|%s|%s|%d", title,
+             is_placeholder_artist_3ds(artist) ? "" : artist,
+             is_placeholder_album_3ds(album) ? "" : album, durSec > 0 ? durSec : 0);
+    uint64_t h = fnv64_ci_3ds(key);
+    char cachePath[256];
+    snprintf(cachePath, sizeof(cachePath), REMOTE_LRC_DIR "/%016llx.lrc", (unsigned long long)h);
+
+    load_lrc_shit(cachePath);
+    bool hasLocal = (lrcLineCount > 0) || has_local_lrc(cachePath);
+
+    LightLock_Lock(&lyricsLock);
+    currentTrackGeneration++;
+    downloadedLrcReady = false;
+    lyricsDebugStatus[0] = '\0';
+    snprintf(activeLyricsPath, sizeof(activeLyricsPath), "%s", cachePath);
+    if (!hasLocal) {
+        memset(&pendingLyricsJob, 0, sizeof(pendingLyricsJob));
+        snprintf(pendingLyricsJob.songPath, sizeof(pendingLyricsJob.songPath), "%s", cachePath);
+        snprintf(pendingLyricsJob.title, sizeof(pendingLyricsJob.title), "%.*s", (int)(sizeof(pendingLyricsJob.title) - 1), title);
+        snprintf(pendingLyricsJob.artist, sizeof(pendingLyricsJob.artist), "%.*s", (int)(sizeof(pendingLyricsJob.artist) - 1), artist ? artist : "");
+        snprintf(pendingLyricsJob.album, sizeof(pendingLyricsJob.album), "%.*s", (int)(sizeof(pendingLyricsJob.album) - 1), album ? album : "");
+        pendingLyricsJob.durationSec = durSec;
+        pendingLyricsJob.generation = currentTrackGeneration;
+        pendingLyricsJob.enqueueTimeMs = osGetTime();
+        hasPendingLyricsJob = true;
+    } else {
+        hasPendingLyricsJob = false;
+    }
+    LightLock_Unlock(&lyricsLock);
+}
+
+static void make_lrc_path(const char* songPath, char* lrcPath, size_t lrcPathSize) {
     if (!lrcPath || lrcPathSize == 0) return;
     lrcPath[0] = '\0';
     if (!songPath || songPath[0] == '\0') return;
@@ -10,69 +90,132 @@ void build_lrc_path(const char* songPath, char* lrcPath, size_t lrcPathSize) {
     snprintf(lrcPath, maxCopy + 1, "%s", songPath);
     char* slash = strrchr(lrcPath, '/');
     char* dot = strrchr(lrcPath, '.');
-    if (dot && (!slash || dot > slash)) {
-        strcpy(dot, ".lrc");
-    } else {
-        strcat(lrcPath, ".lrc");
-    }
+    if (dot && (!slash || dot > slash)) strcpy(dot, ".lrc");
+    else strcat(lrcPath, ".lrc");
 }
 
-bool lrc_file_exists(const char* songPath) {
+bool has_local_lrc(const char* songPath) {
     char lrcPath[1024];
-    build_lrc_path(songPath, lrcPath, sizeof(lrcPath));
+    make_lrc_path(songPath, lrcPath, sizeof(lrcPath));
     if (lrcPath[0] == '\0') return false;
     struct stat st;
     return (stat(lrcPath, &st) == 0 && !S_ISDIR(st.st_mode));
 }
 
-void load_lrc_file(const char* songPath) { //fuck you
+static int cmp_lrc_lines_3ds(const void* a, const void* b) {
+    const LrcLine* la = (const LrcLine*)a;
+    const LrcLine* lb = (const LrcLine*)b;
+    return (la->timestamp < lb->timestamp) ? -1 : ((la->timestamp > lb->timestamp) ? 1 : 0);
+}
+
+static bool parse_lrc_timestamp(const char** cursor, float* outTime) {
+    const char* p = *cursor;
+    if (*p != '[') return false;
+    p++;
+
+    int minutes = 0, seconds = 0;
+    int minuteDigits = 0, secondDigits = 0;
+    while (isdigit((unsigned char)*p)) {
+        int digit = *p++ - '0';
+        if (minutes > (10000 - digit) / 10) return false;
+        minutes = minutes * 10 + digit;
+        minuteDigits++;
+    }
+    if (minuteDigits == 0 || *p++ != ':') return false;
+    while (isdigit((unsigned char)*p)) {
+        seconds = seconds * 10 + (*p++ - '0');
+        secondDigits++;
+        if (seconds >= 60) return false;
+    }
+    if (secondDigits == 0) return false;
+
+    float fraction = 0.0f;
+    if (*p == '.' || *p == ',') {
+        p++;
+        float place = 0.1f;
+        int fractionDigits = 0;
+        while (isdigit((unsigned char)*p)) {
+            if (fractionDigits < 3) {
+                fraction += (float)(*p - '0') * place;
+                place *= 0.1f;
+            }
+            p++;
+            fractionDigits++;
+        }
+        if (fractionDigits == 0) return false;
+    }
+    if (*p != ']') return false;
+
+    *cursor = p + 1;
+    *outTime = (float)(minutes * 60 + seconds) + fraction;
+    return true;
+}
+
+static int parse_lrc_line_3ds(const char* line, LrcLine* outLines, int outCapacity,
+                             bool* outHasText, float* outMaxTimestamp) {
+    const char* p = line;
+    if ((unsigned char)p[0] == 0xEF && (unsigned char)p[1] == 0xBB && (unsigned char)p[2] == 0xBF) p += 3;
+
+    float stamps[8];
+    int stampCount = 0;
+    while (*p == '[' && stampCount < 8) {
+        const char* next = p;
+        if (!parse_lrc_timestamp(&next, &stamps[stampCount])) break;
+        p = next;
+        stampCount++;
+    }
+    if (stampCount == 0) return 0;
+
+    while (*p == ' ' || *p == '\t') p++;
+    char cleanText[256];
+    nuke_weird_utf8_chars(p, cleanText, sizeof(cleanText));
+    bool hasText = cleanText[0] != '\0';
+    if (outHasText) *outHasText = hasText;
+
+    int stored = 0;
+    for (int i = 0; i < stampCount; i++) {
+        if (outMaxTimestamp && stamps[i] > *outMaxTimestamp) *outMaxTimestamp = stamps[i];
+        if (outLines && stored < outCapacity) {
+            outLines[stored].timestamp = stamps[i];
+            copy_str_safe(outLines[stored].text, sizeof(outLines[stored].text), cleanText);
+            stored++;
+        }
+    }
+    return outLines ? stored : stampCount;
+}
+
+void load_lrc_shit(const char* songPath) { //fuck you
     lrcLineCount = 0;
     currentLrcIndex = -1;
     lyricScrollPos = -1.0f;
 
     char lrcPath[1024];
-    build_lrc_path(songPath, lrcPath, sizeof(lrcPath));
-
+    make_lrc_path(songPath, lrcPath, sizeof(lrcPath));
     FILE* f = fopen(lrcPath, "r");
     if (!f) return;
 
-    char line[256];
+    char line[512];
     while (fgets(line, sizeof(line), f) && lrcLineCount < MAX_LRC_LINES) {
         char* b1 = strchr(line, '[');
-        char* b2 = strchr(line, ']');
-        if (b1 && b2 && b2 > b1) {
-            if (strncasecmp(b1 + 1, "bpm:", 4) == 0) {
-                float b = 0.0f;
-                if (sscanf(b1 + 5, "%f", &b) == 1 && b >= 40.0f && b <= 240.0f) {
-                    detectedBPM = b;
-                    hasTrackBpmTag = true;
-                }
-                continue;
+        if (b1 && strncasecmp(b1 + 1, "bpm:", 4) == 0) {
+            float b = 0.0f;
+            if (sscanf(b1 + 5, "%f", &b) == 1 && b >= 40.0f && b <= 240.0f) {
+                detectedBPM = b;
+                hasTrackBpmTag = true;
             }
-
-            int min = 0; float sec = 0.0f;
-            if (sscanf(b1 + 1, "%d:%f", &min, &sec) >= 2) {
-                lrcLines[lrcLineCount].timestamp = (float)min * 60.0f + sec;
-                char* text = b2 + 1;
-                while (*text == ' ' || *text == '\t') text++;
-                size_t len = strlen(text);
-                while (len > 0 && (text[len-1] == '\r' || text[len-1] == '\n')) {
-                    text[--len] = '\0';
-                }
-                char cleanText[256];
-                nuke_weird_utf8_chars(text, cleanText, sizeof(cleanText));
-                if (cleanText[0] == '\0' && text[0] != '\0') {
-                    strcpy(cleanText, "~ ~ ~");
-                }
-                snprintf(lrcLines[lrcLineCount].text, sizeof(lrcLines[lrcLineCount].text), "%s", cleanText);
-                lrcLineCount++;
-            }
+            continue;
         }
+
+        char* nl = strpbrk(line, "\r\n");
+        if (nl) *nl = '\0';
+        lrcLineCount += parse_lrc_line_3ds(line, &lrcLines[lrcLineCount],
+                                            MAX_LRC_LINES - lrcLineCount, NULL, NULL);
     }
     fclose(f);
+    if (lrcLineCount > 1) qsort(lrcLines, (size_t)lrcLineCount, sizeof(LrcLine), cmp_lrc_lines_3ds);
 }
 
-void url_encode_str(const char* src, char* dst, size_t dstSize) {
+void encode_url_str(const char* src, char* dst, size_t dstSize) {
     static const char hex[] = "0123456789ABCDEF";
     size_t d = 0;
     for (size_t i = 0; src && src[i] != '\0' && d + 4 < dstSize; i++) {
@@ -80,10 +223,6 @@ void url_encode_str(const char* src, char* dst, size_t dstSize) {
         if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
             c == '-' || c == '_' || c == '.' || c == '~') {
             dst[d++] = (char)c;
-        } else if (c == ' ') {
-            if (d + 4 < dstSize) {
-                dst[d++] = '%'; dst[d++] = '2'; dst[d++] = '0';
-            }
         } else {
             dst[d++] = '%';
             dst[d++] = hex[(c >> 4) & 0xF];
@@ -93,41 +232,28 @@ void url_encode_str(const char* src, char* dst, size_t dstSize) {
     dst[d] = '\0';
 }
 
-void clean_query_title(const char* src, char* dst, size_t dstSize) {
+static void clean_search_title(const char* src, char* dst, size_t dstSize) {
     if (!src || !dst || dstSize == 0) return;
     const char* p = src;
-    
-    if (*p >= '0' && *p <= '9') {
-        const char* q = p;
-        while ((*q >= '0' && *q <= '9') || *q == '-') q++;
-        if (*q == ' ' || *q == '.') {
-            while (*q == ' ' || *q == '.' || *q == '-') q++;
-            if (*q != '\0') p = q;
-        }
+    const char* q = p;
+    while (isdigit((unsigned char)*q)) q++;
+    if (q > p && ((*q == '.' && q[1] == ' ') || (*q == '-' && q[1] == ' '))) {
+        while (*q == '.' || *q == '-' || *q == ' ') q++;
+        if (*q != '\0') p = q;
     }
     size_t d = 0;
     while (p[0] != '\0' && d + 1 < dstSize) {
-        if (p[0] == '(' && p[1] >= '0' && p[1] <= '9' && p[2] == ')') {
-            p += 3;
-            continue;
-        }
-        dst[d++] = *p++;
+        dst[d++] = p[0];
+        p++;
     }
-    while (d > 0 && dst[d-1] == ' ') d--;
+    while (d > 0 && (dst[d - 1] == ' ' || dst[d - 1] == '\t')) d--;
     dst[d] = '\0';
-}
-
-static uint32_t hash_str_fnv1a(const char* s) {
-    uint32_t h = 2166136261u;
-    if (!s) return h;
-    for (size_t i = 0; s[i] != '\0'; i++) {
-        h ^= (unsigned char)s[i];
-        h *= 16777619u;
+    if (dst[0] == '\0') {
+        copy_str_safe(dst, dstSize, src);
     }
-    return h;
 }
 
-bool is_nothingburger_title(const char* title) {
+static bool is_nothingburger_title(const char* title) {
     if (!title || strlen(title) < 2) return true;
     return (strcasecmp(title, "Audio Track") == 0 ||
             strcasecmp(title, "Inst") == 0 ||
@@ -136,14 +262,13 @@ bool is_nothingburger_title(const char* title) {
             strcasecmp(title, "Vocals") == 0);
 }
 
-char* httpc_fetch_json(const char* startUrl, uint32_t activeGen, Result* outRet, u32* outHttpStatus, size_t* outLen) {
-    if (outLen) *outLen = 0;
+static char* grab_http_json(const char* startUrl, uint32_t activeGen, Result* outRet, u32* outHttpStatus) {
     if (outRet) *outRet = 0;
     if (outHttpStatus) *outHttpStatus = 0;
     if (!startUrl || !hasHttpcService) return NULL;
     if (activeGen != 0 && currentTrackGeneration != activeGen) return NULL;
 
-    char urlBuf[1280];
+    char urlBuf[3072];
     snprintf(urlBuf, sizeof(urlBuf), "%s", startUrl);
 
     httpcContext ctx;
@@ -160,18 +285,12 @@ char* httpc_fetch_json(const char* startUrl, uint32_t activeGen, Result* outRet,
             httpcSetSSLOpt(&ctx, SSLCOPT_DisableVerify);
         }
         httpcSetKeepAlive(&ctx, HTTPC_KEEPALIVE_DISABLED);
-        httpcAddRequestHeaderField(&ctx, "User-Agent", "MyCoolMusicPlayer/1.0 (kirb2109@gmail.com)");
-        if (strstr(urlBuf, "music.163.com")) httpcAddRequestHeaderField(&ctx, "Referer", "http://music.163.com/");
+        httpcAddRequestHeaderField(&ctx, "User-Agent", "FRTN/1.0 (kirb2109@gmail.com)");
 
         ret = httpcBeginRequest(&ctx);
-        if (R_FAILED(ret)) {
-            if (outRet) *outRet = ret;
-            httpcCancelConnection(&ctx);
-            httpcCloseContext(&ctx);
-            return NULL;
+        if (R_SUCCEEDED(ret)) {
+            ret = httpcGetResponseStatusCodeTimeout(&ctx, &statusCode, 15000000000ULL);
         }
-
-        ret = httpcGetResponseStatusCodeTimeout(&ctx, &statusCode, 15000000000ULL);
         if (R_FAILED(ret)) {
             if (outRet) *outRet = ret;
             httpcCancelConnection(&ctx);
@@ -179,10 +298,10 @@ char* httpc_fetch_json(const char* startUrl, uint32_t activeGen, Result* outRet,
             return NULL;
         }
         if (outHttpStatus) *outHttpStatus = statusCode;
-        lastfm_update_utc_offset_from_http(&ctx);
+        sync_utc_from_http(&ctx);
 
         if ((statusCode >= 301 && statusCode <= 303) || (statusCode >= 307 && statusCode <= 308)) {
-            char nextUrl[1280];
+            char nextUrl[3072];
             if (R_SUCCEEDED(httpcGetResponseHeader(&ctx, "Location", nextUrl, sizeof(nextUrl)))) {
                 snprintf(urlBuf, sizeof(urlBuf), "%s", nextUrl);
                 httpcCancelConnection(&ctx);
@@ -199,9 +318,9 @@ char* httpc_fetch_json(const char* startUrl, uint32_t activeGen, Result* outRet,
         return NULL;
     }
 
-    const u32 MAX_JSON_SIZE = 256 * 1024;
-    const u32 CHUNK_SIZE    = 4096; // this fucking timeout shit
-    u32 cap = CHUNK_SIZE * 2;
+    const u32 maxJson = 256 * 1024;
+    const u32 chunkSz = 4096; // this fucking timeout shit
+    u32 cap = chunkSz * 2;
     u32 total = 0;
     char* buf = (char*)malloc(cap);
     if (!buf) { httpcCancelConnection(&ctx); httpcCloseContext(&ctx); return NULL; }
@@ -213,10 +332,10 @@ char* httpc_fetch_json(const char* startUrl, uint32_t activeGen, Result* outRet,
             httpcCloseContext(&ctx);
             return NULL;
         }
-        if (total + CHUNK_SIZE + 1 > cap) {
-            if (cap >= MAX_JSON_SIZE) break;
-            u32 newCap = cap + CHUNK_SIZE * 4;
-            if (newCap > MAX_JSON_SIZE) newCap = MAX_JSON_SIZE;
+        if (total + chunkSz + 1 > cap) {
+            if (cap >= maxJson) break;
+            u32 newCap = cap + chunkSz * 4;
+            if (newCap > maxJson) newCap = maxJson;
             char* nb = (char*)realloc(buf, newCap);
             if (!nb) {
                 free(buf);
@@ -227,16 +346,14 @@ char* httpc_fetch_json(const char* startUrl, uint32_t activeGen, Result* outRet,
             buf = nb;
             cap = newCap;
         }
-        u32 space = (cap - total - 1 < CHUNK_SIZE) ? (cap - total - 1) : CHUNK_SIZE;
+        u32 space = (cap - total - 1 < chunkSz) ? (cap - total - 1) : chunkSz;
         if (space == 0) break;
         u32 readSz = 0;
         ret = httpcDownloadData(&ctx, (u8*)(buf + total), space, &readSz);
         total += readSz;
     } while (ret == (s32)HTTPC_RESULTCODE_DOWNLOADPENDING);
 
-    if (ret == (s32)HTTPC_RESULTCODE_DOWNLOADPENDING) {
-        httpcCancelConnection(&ctx);
-    }
+    if (ret == (s32)HTTPC_RESULTCODE_DOWNLOADPENDING) httpcCancelConnection(&ctx);
     httpcCloseContext(&ctx);
 
     if (total == 0 || (ret != 0 && ret != (s32)HTTPC_RESULTCODE_DOWNLOADPENDING)) {
@@ -245,217 +362,308 @@ char* httpc_fetch_json(const char* startUrl, uint32_t activeGen, Result* outRet,
         return NULL;
     }
     buf[total] = '\0';
-    if (outLen) *outLen = total;
     return buf;
 }
 
-static bool extract_json_lrc_field(const char* json, const char* keyWithQuotes, char* outLrc, size_t outCap) {
-    if (!json || !keyWithQuotes || !outLrc || outCap < 16) return false;
-    size_t klen = strlen(keyWithQuotes);
-    const char* p = json;
-    while ((p = strstr(p, keyWithQuotes)) != NULL) {
-        p += klen;
-        while (*p == ' ' || *p == '\t' || *p == ':') p++;
-        if (strncmp(p, "null", 4) == 0) continue;
-        if (*p != '"') continue;
-        p++;
-
-        size_t o = 0;
-        while (*p != '\0' && *p != '"' && o + 4 < outCap) {
-            if (*p == '\\' && p[1] != '\0') {
-                p++;
-                if (*p == 'n') { outLrc[o++] = '\n'; p++; }
-                else if (*p == 'r') { p++; }
-                else if (*p == 't') { outLrc[o++] = ' '; p++; }
-                else if (*p == '"' || *p == '\\' || *p == '/') { outLrc[o++] = *p++; }
-                else if (*p == 'u' && p[1] && p[2] && p[3] && p[4]) {
-                    unsigned int cp = 0;
-                    if (sscanf(p + 1, "%4x", &cp) == 1) {
-                        if (cp < 0x80) {
-                            outLrc[o++] = (char)cp;
-                        } else if (cp < 0x800) {
-                            outLrc[o++] = (char)(0xC0 | (cp >> 6));
-                            outLrc[o++] = (char)(0x80 | (cp & 0x3F));
-                        } else {
-                            outLrc[o++] = (char)(0xE0 | (cp >> 12));
-                            outLrc[o++] = (char)(0x80 | ((cp >> 6) & 0x3F));
-                            outLrc[o++] = (char)(0x80 | (cp & 0x3F));
-                        }
-                    }
-                    p += 5;
-                } else {
-                    outLrc[o++] = *p++;
-                }
-            } else {
-                outLrc[o++] = *p++;
-            }
-        }
-        outLrc[o] = '\0';
-        if (o > 8 && strchr(outLrc, '[') && strchr(outLrc, ':')) {
-            return true;
+static const char* skip_json_string(const char* p, const char* end) {
+    if (p >= end || *p != '"') return NULL;
+    for (p++; p < end; p++) {
+        if (*p == '\\') {
+            if (++p >= end) return NULL;
+        } else if (*p == '"') {
+            return p + 1;
         }
     }
-    return false;
+    return NULL;
 }
 
-static int extract_netease_songs(const char* json, long* outIds,
-                                  char* outArtists, char* outTitles,
-                                  int maxIds, int cap) {
-    if (!json || !outIds || maxIds <= 0) return 0;
-    const char* p = strstr(json, "\"songs\"");
-    if (!p) return 0;
-    p = strchr(p, '[');
-    if (!p) return 0;
-    p++;
+static const char* skip_json_value(const char* p, const char* end) {
+    if (p >= end) return NULL;
+    if (*p == '"') return skip_json_string(p, end);
+    if (*p == '{' || *p == '[') {
+        int depth = 0;
+        for (; p < end; p++) {
+            if (*p == '"') {
+                const char* after = skip_json_string(p, end);
+                if (!after) return NULL;
+                p = after - 1;
+            } else if (*p == '{' || *p == '[') {
+                depth++;
+            } else if (*p == '}' || *p == ']') {
+                if (--depth == 0) return p + 1;
+            }
+        }
+        return NULL;
+    }
+    while (p < end && *p != ',' && *p != '}' && *p != ']' && !isspace((unsigned char)*p)) p++;
+    return p;
+}
 
-    int count = 0;
-    int depth = 0;
-    bool inStr = false;
+static const char* json_object_member(const char* object, const char* objectEnd, const char* name) {
+    const char* p = object + 1;
+    size_t nameLen = strlen(name);
+    while (p < objectEnd) {
+        while (p < objectEnd && (isspace((unsigned char)*p) || *p == ',')) p++;
+        if (p >= objectEnd || *p == '}') return NULL;
+        const char* keyEnd = skip_json_string(p, objectEnd);
+        if (!keyEnd) return NULL;
+        bool matches = (size_t)(keyEnd - p) == nameLen + 2 && memcmp(p + 1, name, nameLen) == 0;
+        p = keyEnd;
+        while (p < objectEnd && isspace((unsigned char)*p)) p++;
+        if (p >= objectEnd || *p++ != ':') return NULL;
+        while (p < objectEnd && isspace((unsigned char)*p)) p++;
+        const char* value = p;
+        const char* valueEnd = skip_json_value(value, objectEnd);
+        if (!valueEnd) return NULL;
+        if (matches) return value;
+        p = valueEnd;
+    }
+    return NULL;
+}
 
-    while (*p != '\0' && count < maxIds) {
-        if (inStr) {
-            if (*p == '\\' && p[1] != '\0') { p += 2; continue; }
-            if (*p == '"') { inStr = false; p++; continue; }
-            p++;
+static int json_hex_value(char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+
+static bool append_utf8(char* out, size_t outCap, size_t* length, unsigned int cp) {
+    unsigned char bytes[4];
+    size_t count;
+    if (cp <= 0x7F) {
+        bytes[0] = (unsigned char)cp;
+        count = 1;
+    } else if (cp <= 0x7FF) {
+        bytes[0] = (unsigned char)(0xC0 | (cp >> 6));
+        bytes[1] = (unsigned char)(0x80 | (cp & 0x3F));
+        count = 2;
+    } else if (cp <= 0xFFFF) {
+        bytes[0] = (unsigned char)(0xE0 | (cp >> 12));
+        bytes[1] = (unsigned char)(0x80 | ((cp >> 6) & 0x3F));
+        bytes[2] = (unsigned char)(0x80 | (cp & 0x3F));
+        count = 3;
+    } else if (cp <= 0x10FFFF) {
+        bytes[0] = (unsigned char)(0xF0 | (cp >> 18));
+        bytes[1] = (unsigned char)(0x80 | ((cp >> 12) & 0x3F));
+        bytes[2] = (unsigned char)(0x80 | ((cp >> 6) & 0x3F));
+        bytes[3] = (unsigned char)(0x80 | (cp & 0x3F));
+        count = 4;
+    } else {
+        return false;
+    }
+    if (*length + count >= outCap) return false;
+    memcpy(out + *length, bytes, count);
+    *length += count;
+    return true;
+}
+
+static bool decode_json_string_value(const char* value, const char* end, char* out, size_t outCap) {
+    if (!value || value >= end || *value != '"' || !out || outCap == 0) return false;
+    size_t length = 0;
+    const char* p = value + 1;
+    while (p < end && *p != '"') {
+        if (*p != '\\') {
+            if ((unsigned char)*p < 0x20 || length + 1 >= outCap) return false;
+            out[length++] = *p++;
             continue;
         }
-
-        if (*p == '"') {
-            if (depth == 1 && strncmp(p, "\"id\"", 4) == 0) {
-                const char* q = p + 4;
-                while (*q == ' ' || *q == '\t') q++;
-                if (*q == ':') {
-                    q++;
-                    while (*q == ' ' || *q == '\t') q++;
-                    long idVal = atol(q);
-                    if (idVal > 0) {
-                        outIds[count] = idVal;
-                        if (outArtists) outArtists[count * cap] = '\0';
-                        if (outTitles)  outTitles[count * cap]  = '\0';
-                        count++;
-                    }
-                }
-                p += 4; continue;
-            }
-            if (outTitles && count > 0 && depth == 1 && strncmp(p, "\"name\"", 6) == 0) {
-                const char* n = p + 6;
-                while (*n == ' ' || *n == '\t' || *n == ':') n++;
-                if (*n == '"') {
-                    n++;
-                    char* dst = outTitles + (count - 1) * cap;
-                    int ni = 0;
-                    while (*n && *n != '"' && ni < cap - 1) {
-                        if (*n == '\\' && n[1]) n++;
-                        dst[ni++] = *n++;
-                    }
-                    dst[ni] = '\0';
-                }
-                p += 6; continue;
-            }
-            if (outArtists && count > 0 && depth == 1 && strncmp(p, "\"artists\"", 9) == 0) {
-                const char* a = strstr(p + 9, "\"name\"");
-                const char* endBracket = strchr(p + 9, ']');
-                if (a && (!endBracket || a < endBracket)) {
-                    a += 6;
-                    while (*a == ' ' || *a == '\t' || *a == ':') a++;
-                    if (*a == '"') {
-                        a++;
-                        char* dst = outArtists + (count - 1) * cap;
-                        int ai = 0;
-                        while (*a && *a != '"' && ai < cap - 1) {
-                            if (*a == '\\' && a[1]) a++;
-                            dst[ai++] = *a++;
-                        }
-                        dst[ai] = '\0';
-                    }
-                }
-                p += 9; continue;
-            }
-            inStr = true; p++; continue;
-        }
-
-        if (*p == '{') depth++;
-        else if (*p == '}') { if (depth > 0) depth--; }
-        else if (*p == ']' && depth == 0) break;
         p++;
+        if (p >= end) return false;
+        char escaped = *p++;
+        if (escaped == '"' || escaped == '\\' || escaped == '/') {
+            if (length + 1 >= outCap) return false;
+            out[length++] = escaped;
+        } else if (escaped == 'n' || escaped == 'r' || escaped == 't' ||
+                   escaped == 'b' || escaped == 'f') {
+            if (length + 1 >= outCap) return false;
+            out[length++] = (escaped == 'n') ? '\n' : ((escaped == 'r') ? '\r' :
+                              ((escaped == 't') ? '\t' : ((escaped == 'b') ? '\b' : '\f')));
+        } else if (escaped == 'u') {
+            if (end - p < 4) return false;
+            unsigned int cp = 0;
+            for (int i = 0; i < 4; i++) {
+                int digit = json_hex_value(p[i]);
+                if (digit < 0) return false;
+                cp = (cp << 4) | (unsigned int)digit;
+            }
+            p += 4;
+            if (cp >= 0xD800 && cp <= 0xDBFF && end - p >= 6 && p[0] == '\\' && p[1] == 'u') {
+                unsigned int low = 0;
+                bool validLow = true;
+                for (int i = 0; i < 4; i++) {
+                    int digit = json_hex_value(p[i + 2]);
+                    if (digit < 0) { validLow = false; break; }
+                    low = (low << 4) | (unsigned int)digit;
+                }
+                if (validLow && low >= 0xDC00 && low <= 0xDFFF) {
+                    cp = 0x10000 + ((cp - 0xD800) << 10) + (low - 0xDC00);
+                    p += 6;
+                } else {
+                    cp = 0xFFFD;
+                }
+            } else if (cp >= 0xD800 && cp <= 0xDFFF) {
+                cp = 0xFFFD;
+            }
+            if (!append_utf8(out, outCap, &length, cp)) return false;
+        } else {
+            return false;
+        }
     }
-    return count;
+    if (p >= end || *p != '"') return false;
+    out[length] = '\0';
+    return true;
 }
 
-static bool str_fuzzy_match(const char* haystack, const char* needle) {
-    if (!needle || needle[0] == '\0') return true;
-    if (!haystack || haystack[0] == '\0') return true;
-    size_t nlen = strlen(needle);
-    for (size_t i = 0; haystack[i]; i++) {
-        if (strncasecmp(haystack + i, needle, nlen) == 0) return true;
+static bool json_get_string(const char* object, const char* objectEnd, const char* name,
+                            char* out, size_t outCap) {
+    const char* value = json_object_member(object, objectEnd, name);
+    return decode_json_string_value(value, objectEnd, out, outCap);
+}
+
+static bool json_get_number(const char* object, const char* objectEnd, const char* name, float* out) {
+    const char* value = json_object_member(object, objectEnd, name);
+    if (!value || value >= objectEnd || *value == 'n') return false;
+    char* numberEnd = NULL;
+    float number = strtof(value, &numberEnd);
+    if (numberEnd == value || numberEnd > objectEnd || !isfinite(number)) return false;
+    *out = number;
+    return true;
+}
+
+static void normalize_match_text(const char* src, char* out, size_t outCap) {
+    size_t length = 0;
+    bool pendingSpace = false;
+    if (outCap == 0) return;
+    for (const unsigned char* p = (const unsigned char*)src; p && *p && length + 1 < outCap; p++) {
+        unsigned char c = *p;
+        if (c >= 0x80 || isalnum(c)) {
+            if (pendingSpace && length > 0 && length + 1 < outCap) out[length++] = ' ';
+            pendingSpace = false;
+            out[length++] = (c < 0x80) ? (char)tolower(c) : (char)c;
+        } else {
+            pendingSpace = true;
+        }
     }
-    return false;
+    out[length] = '\0';
 }
 
-static bool candidate_matches_artist(const char* artistField, const char* titleField,
-                                      const char* expectedArtist) {
-    if (!expectedArtist || expectedArtist[0] == '\0') return true;
-    bool artistKnown = (artistField && artistField[0] != '\0');
-    bool titleKnown  = (titleField  && titleField[0]  != '\0');
-    if (!artistKnown && !titleKnown) return true;
-    if (artistKnown && str_fuzzy_match(artistField, expectedArtist)) return true;
-    if (titleKnown  && str_fuzzy_match(titleField,  expectedArtist)) return true;
-    return false;
+static bool is_valid_synced_lrc(const char* lrc, int targetDuration) {
+    if (!lrc || !lrc[0]) return false;
+    int timedTags = 0, lyricLines = 0;
+    float maxTimestamp = 0.0f;
+    const char* p = lrc;
+    while (*p) {
+        char line[1024];
+        size_t length = 0;
+        while (p[length] && p[length] != '\n' && p[length] != '\r') length++;
+        size_t copyLength = (length < sizeof(line) - 1) ? length : sizeof(line) - 1;
+        memcpy(line, p, copyLength);
+        line[copyLength] = '\0';
+        bool hasText = false;
+        int tags = parse_lrc_line_3ds(line, NULL, 0, &hasText, &maxTimestamp);
+        timedTags += tags;
+        if (tags > 0 && hasText) lyricLines++;
+        p += length;
+        while (*p == '\n' || *p == '\r') p++;
+    }
+    return timedTags >= 2 && lyricLines >= 2 &&
+           (targetDuration <= 0 || maxTimestamp <= (float)targetDuration + 15.0f);
 }
 
+static bool select_matching_synced_lrc(const char* json, const char* title, const char* artist,
+                                       const char* album, int targetDuration,
+                                       bool hasArtist, bool hasAlbum, char* outLrc, size_t outCap) {
+    if (!json || !title || !outLrc || outCap < 16) return false;
+    char targetTitle[512], targetArtist[512], targetAlbum[512];
+    normalize_match_text(title, targetTitle, sizeof(targetTitle));
+    normalize_match_text(artist, targetArtist, sizeof(targetArtist));
+    normalize_match_text(album, targetAlbum, sizeof(targetAlbum));
+    if (!targetTitle[0]) return false;
 
-static void set_lyrics_debug_status(const char* msg) {
+    const char* bestLyrics = NULL;
+    const char* bestObjectEnd = NULL;
+    int bestScore = -1;
+    const char* end = json + strlen(json);
+    const char* p = json;
+    while (p < end) {
+        if (*p == '"') {
+            const char* after = skip_json_string(p, end);
+            if (!after) break;
+            p = after;
+        } else if (*p == '{') {
+            const char* objectEnd = skip_json_value(p, end);
+            if (!objectEnd) break;
+
+            char resultTitle[256], resultArtist[256], resultAlbum[256];
+            char normTitle[512], normArtist[512], normAlbum[512];
+            const char* lyricsValue = json_object_member(p, objectEnd, "syncedLyrics");
+            bool metadataOk = json_get_string(p, objectEnd, "trackName", resultTitle, sizeof(resultTitle)) &&
+                              json_get_string(p, objectEnd, "artistName", resultArtist, sizeof(resultArtist));
+            if (metadataOk && lyricsValue && *lyricsValue == '"') {
+                normalize_match_text(resultTitle, normTitle, sizeof(normTitle));
+                normalize_match_text(resultArtist, normArtist, sizeof(normArtist));
+                bool match = strcmp(targetTitle, normTitle) == 0;
+                if (hasArtist) match = match && strcmp(targetArtist, normArtist) == 0;
+                else match = match && hasAlbum;
+
+                float resultDuration = 0.0f;
+                bool hasResultDuration = json_get_number(p, objectEnd, "duration", &resultDuration);
+                if (targetDuration > 0) {
+                    match = match && hasResultDuration && resultDuration > 0.0f &&
+                            fabsf(resultDuration - (float)targetDuration) <= 6.0f;
+                }
+
+                bool albumMatch = false;
+                if (json_get_string(p, objectEnd, "albumName", resultAlbum, sizeof(resultAlbum))) {
+                    normalize_match_text(resultAlbum, normAlbum, sizeof(normAlbum));
+                    albumMatch = targetAlbum[0] && strcmp(targetAlbum, normAlbum) == 0;
+                }
+                if (!hasArtist) match = match && albumMatch;
+
+                int score = 100;
+                if (albumMatch) score += 20;
+                if (hasResultDuration && targetDuration > 0) {
+                    score += 6 - (int)fabsf(resultDuration - (float)targetDuration);
+                }
+                if (match && score > bestScore) {
+                    bestScore = score;
+                    bestLyrics = lyricsValue;
+                    bestObjectEnd = objectEnd;
+                }
+            }
+            p = objectEnd;
+        } else {
+            p++;
+        }
+    }
+
+    if (!bestLyrics || !decode_json_string_value(bestLyrics, bestObjectEnd, outLrc, outCap)) return false;
+    return is_valid_synced_lrc(outLrc, targetDuration);
+}
+
+static void set_lrc_status(const char* msg) {
     LightLock_Lock(&lyricsLock);
     snprintf(lyricsDebugStatus, sizeof(lyricsDebugStatus), "%s", msg ? msg : "");
     LightLock_Unlock(&lyricsLock);
 }
 
-static char* fetch_with_retry(const char* url, uint32_t gen,
-                              Result* outErr, u32* outHttp, size_t* outLen,
-                              int maxTries) {
-    char* r = NULL;
+static char* fetch_json_retry(const char* url, uint32_t gen, Result* outErr, u32* outHttp, int maxTries) {
     for (int t = 0; t < maxTries; t++) {
         if (isAppSuspended || !lyricsThreadRun) return NULL;
         if (gen != 0 && currentTrackGeneration != gen) return NULL;
         if (t > 0) svcSleepThread((s64)(600 + t * 400) * 1000 * 1000LL);
-        r = httpc_fetch_json(url, gen, outErr, outHttp, outLen);
+        char* r = grab_http_json(url, gen, outErr, outHttp);
         if (r) return r;
         if (*outErr == 0 && *outHttp != 0 && *outHttp != 200) break;
     }
     return NULL;
 }
 
-static bool fetch_lrc_for_ids(long* ids, char* artists, char* titles, int count,
-                               uint32_t gen, const char* expectedArtist, int cap,
-                               char* lrcOut, size_t lrcCap,
-                               Result* outErr, u32* outHttp) {
-    char url[1024];
-    size_t jlen = 0;
-    bool useFilter = (expectedArtist && expectedArtist[0] != '\0');
-
-    for (int c = 0; c < count; c++) {
-        if (gen != 0 && currentTrackGeneration != gen) return false;
-        if (useFilter) {
-            const char* art   = artists ? (artists + c * cap) : NULL;
-            const char* title = titles  ? (titles  + c * cap) : NULL;
-            if (!candidate_matches_artist(art, title, expectedArtist)) continue;
-        }
-        svcSleepThread(100 * 1000 * 1000LL);
-        snprintf(url, sizeof(url), "http://music.163.com/api/song/lyric?id=%ld&lv=1", ids[c]);
-        char* lJson = fetch_with_retry(url, gen, outErr, outHttp, &jlen, 3);
-        if (lJson) {
-            const char* lrcSec = strstr(lJson, "\"lrc\"");
-            bool ok = extract_json_lrc_field(lrcSec ? lrcSec : lJson, "\"lyric\"", lrcOut, lrcCap);
-            free(lJson);
-            if (ok) return true;
-        }
-    }
-    return false;
-}
-
 void fnf_lyrics_slave(void* arg) {
+    (void)arg;
     char* lrcOut = (char*)malloc(64 * 1024);
-    uint32_t failedCache[64] = {0};
+    uint64_t failedCache[64] = {0};
     int failedWritePos = 0;
 
     while (lyricsThreadRun) {
@@ -463,9 +671,8 @@ void fnf_lyrics_slave(void* arg) {
             svcSleepThread(200 * 1000 * 1000LL);
             continue;
         }
-        lastfm_process_async();
-        bool haveJob = false;
-        bool deferJob = false;
+        tick_lastfm_bg();
+        bool haveJob = false, deferJob = false;
         LyricsFetchJob job;
 
         LightLock_Lock(&lyricsLock);
@@ -486,137 +693,98 @@ void fnf_lyrics_slave(void* arg) {
         }
 
         if (!lrcOut || !hasAcService || !hasHttpcService || !lyricsEnabled) {
-            set_lyrics_debug_status(!hasHttpcService ? "NO HTTPC" : "");
+            set_lrc_status(!hasHttpcService ? "NO HTTPC" : "");
             continue;
         }
         if (job.generation != currentTrackGeneration) continue;
-        if (lrc_file_exists(job.songPath)) { set_lyrics_debug_status("LOCAL"); continue; }
+        if (has_local_lrc(job.songPath)) { set_lrc_status("LOCAL"); continue; }
 
-        uint32_t pathHash = hash_str_fnv1a(job.songPath);
+        uint64_t pathHash = hash_path_fnv64(job.songPath);
         bool alreadyFailed = false;
         for (int fc = 0; fc < 64; fc++) {
-            if (failedCache[fc] == pathHash && pathHash != 0) { alreadyFailed = true; break; }
+            if (failedCache[fc] == pathHash) { alreadyFailed = true; break; }
         }
         if (alreadyFailed) continue;
 
         char cleanTitle[256];
-        clean_query_title(job.title, cleanTitle, sizeof(cleanTitle));
-        if (is_nothingburger_title(cleanTitle)) { set_lyrics_debug_status("INST"); continue; }
+        clean_search_title(job.title, cleanTitle, sizeof(cleanTitle));
+        if (is_nothingburger_title(cleanTitle)) { set_lrc_status("INST"); continue; }
 
         u32 wifiStatus = 0;
-        Result acuRet = ACU_GetStatus(&wifiStatus);
-        if (R_SUCCEEDED(acuRet) && wifiStatus != 3) {
-            set_lyrics_debug_status("NO WIFI");
+        if (R_SUCCEEDED(ACU_GetStatus(&wifiStatus)) && wifiStatus != 3) {
+            set_lrc_status("NO WIFI");
             continue;
         }
 
-        set_lyrics_debug_status("...");
+        set_lrc_status("...");
 
-        char queryTitle[256];
-        snprintf(queryTitle, sizeof(queryTitle), "%s", cleanTitle);
-        for (size_t qi = 0; queryTitle[qi] != '\0'; qi++) {
-            if (queryTitle[qi] == '-' && (qi == 0 || queryTitle[qi-1] == ' ') && queryTitle[qi+1] == ' ') {
-                queryTitle[qi] = ' ';
-            }
-        }
+        char encTitle[768], encArtist[768], encAlbum[768];
+        encode_url_str(cleanTitle, encTitle, sizeof(encTitle));
 
-        char encTitle[384], encArtist[384], encAlbum[384];
-        url_encode_str(queryTitle, encTitle, sizeof(encTitle));
-
-        bool hasArtist = (job.artist[0] != '\0' && strcmp(job.artist, "3DS Music Library") != 0);
-        bool hasAlbum  = (job.album[0]  != '\0' && strcmp(job.album, "Audio Collection") != 0);
-        if (hasArtist) url_encode_str(job.artist, encArtist, sizeof(encArtist));
-        if (hasAlbum)  url_encode_str(job.album, encAlbum, sizeof(encAlbum));
+        bool hasArtist = !is_placeholder_artist_3ds(job.artist);
+        bool hasAlbum  = !is_placeholder_album_3ds(job.album);
+        if (hasArtist) encode_url_str(job.artist, encArtist, sizeof(encArtist));
+        if (hasAlbum)  encode_url_str(job.album, encAlbum, sizeof(encAlbum));
 
         bool found = false;
-        char url[1280];
+        char url[3072];
         Result lastNetErr = 0;
         u32 lastHttpCode = 0;
-        size_t jlen = 0;
 
         if (job.generation == currentTrackGeneration) {
             if (hasArtist && hasAlbum) {
-                snprintf(url, sizeof(url),
-                    "http://mycoollyricsapi.kirb2109.workers.dev/?artist=%s&track=%s&album=%s",
-                    encArtist, encTitle, encAlbum);
+                snprintf(url, sizeof(url), "%s/?artist=%s&track=%s&album=%s",
+                         LRCLIB_WORKER_BASE, encArtist, encTitle, encAlbum);
             } else if (hasArtist) {
-                snprintf(url, sizeof(url),
-                    "http://mycoollyricsapi.kirb2109.workers.dev/?artist=%s&track=%s",
-                    encArtist, encTitle);
+                snprintf(url, sizeof(url), "%s/?artist=%s&track=%s",
+                         LRCLIB_WORKER_BASE, encArtist, encTitle);
             } else {
-                snprintf(url, sizeof(url),
-                    "http://mycoollyricsapi.kirb2109.workers.dev/?track=%s", //js securingg
-                    encTitle);
+                snprintf(url, sizeof(url), "%s/?track=%s", LRCLIB_WORKER_BASE, encTitle);
             }
 
-            // i hate 3ds wifi
-            char* lJson = fetch_with_retry(url, job.generation, &lastNetErr, &lastHttpCode, &jlen, 3);
+            char* lJson = fetch_json_retry(url, job.generation, &lastNetErr, &lastHttpCode, 3);
             if (lJson) {
-                bool ok = extract_json_lrc_field(lJson, "\"syncedLyrics\"", lrcOut, 64 * 1024);
-                if (!ok) ok = extract_json_lrc_field(lJson, "\"plainLyrics\"", lrcOut, 64 * 1024);
+                found = select_matching_synced_lrc(lJson, cleanTitle, job.artist, job.album,
+                                                   job.durationSec, hasArtist, hasAlbum,
+                                                   lrcOut, 64 * 1024);
                 free(lJson);
-                found = ok;
             }
         }
 
-        #define ARTIST_CAP 128
-        if (!found && job.generation == currentTrackGeneration) {
-            svcSleepThread(200 * 1000 * 1000LL);
-            if (hasArtist) {
-                snprintf(url, sizeof(url), "http://music.163.com/api/search/get?s=%s%%20%s&type=1&limit=5", encTitle, encArtist);
-            } else {
-                snprintf(url, sizeof(url), "http://music.163.com/api/search/get?s=%s&type=1&limit=5", encTitle);
-            }
-            char* neJson = fetch_with_retry(url, job.generation, &lastNetErr, &lastHttpCode, &jlen, 3);
-            if (neJson) {
-                long neIds[5] = {0};
-                char neArtists[5 * ARTIST_CAP];
-                char neTitles[5 * ARTIST_CAP];
-                memset(neArtists, 0, sizeof(neArtists));
-                memset(neTitles,  0, sizeof(neTitles));
-                int neCnt = extract_netease_songs(neJson, neIds, neArtists, neTitles, 5, ARTIST_CAP);
-                free(neJson);
-                found = fetch_lrc_for_ids(neIds, neArtists, neTitles, neCnt, job.generation,
-                                          hasArtist ? job.artist : NULL, ARTIST_CAP,
-                                          lrcOut, 64 * 1024, &lastNetErr, &lastHttpCode);
-            }
-        }
-
-        if (found && !lrc_file_exists(job.songPath)) {
+        if (found && job.generation == currentTrackGeneration && !has_local_lrc(job.songPath)) {
+            make_app_dirs();
             char lrcPath[1024];
-            build_lrc_path(job.songPath, lrcPath, sizeof(lrcPath));
-
+            make_lrc_path(job.songPath, lrcPath, sizeof(lrcPath));
             FILE* f = fopen(lrcPath, "w");
             if (f) {
                 fwrite(lrcOut, 1, strlen(lrcOut), f);
                 fclose(f);
-                set_lyrics_debug_status("OK");
+                set_lrc_status("OK");
             } else {
-                set_lyrics_debug_status("SD ERR");
+                set_lrc_status("SD ERR");
             }
-
             LightLock_Lock(&lyricsLock);
-            if (job.generation == currentTrackGeneration) {
-                downloadedLrcReady = true;
-            }
+            if (job.generation == currentTrackGeneration) downloadedLrcReady = true;
             LightLock_Unlock(&lyricsLock);
         } else if (!found && job.generation == currentTrackGeneration) {
-            if (lastNetErr != 0) {
-                char msg[24];
-                snprintf(msg, sizeof(msg), "ERR %08lX", (unsigned long)lastNetErr);
-                set_lyrics_debug_status(msg);
-            } else if (lastHttpCode != 0 && lastHttpCode != 200) {
-                char msg[24];
-                snprintf(msg, sizeof(msg), "HTTP %lu", (unsigned long)lastHttpCode);
-                set_lyrics_debug_status(msg);
+            if (lastNetErr == 0 && (lastHttpCode == 0 || lastHttpCode == 200 || lastHttpCode == 404) && !has_local_lrc(job.songPath)) {
+                make_app_dirs();
+                char lrcPath[1024];
+                make_lrc_path(job.songPath, lrcPath, sizeof(lrcPath));
+                FILE* ef = fopen(lrcPath, "w");
+                if (ef) fclose(ef);
+                set_lrc_status("NONE");
             } else {
-                set_lyrics_debug_status("NO LRC");
+                char msg[24];
+                if (lastNetErr != 0) snprintf(msg, sizeof(msg), "ERR %08lX", (unsigned long)lastNetErr);
+                else if (lastHttpCode != 0 && lastHttpCode != 200) snprintf(msg, sizeof(msg), "HTTP %lu", (unsigned long)lastHttpCode);
+                else snprintf(msg, sizeof(msg), "NO LRC");
+                set_lrc_status(msg);
             }
             failedCache[failedWritePos] = pathHash;
             failedWritePos = (failedWritePos + 1) % 64;
         }
     }
-    if (lrcOut) free(lrcOut);
+    free(lrcOut);
     threadExit(0);
 }
-

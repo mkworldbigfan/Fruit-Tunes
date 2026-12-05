@@ -1,14 +1,26 @@
 #include "app_state.h"
 
+#define OSF_LEN 1024
+
 static float beatLpBass2 = 0.0f;
+static float beatLpMid = 0.0f;
+static float beatPrevBass = 0.0f;
+static float beatPrevMid = 0.0f;
 static float beatPrevHigh = 0.0f;
+static float beatAvgEnergy = 0.02f;
 static float beatFluxPrev = 0.0f;
 static float beatFluxPrev2 = 0.0f;
 static float beatFluxPrevTime = -1.0f;
 static float beatFluxVar = 0.01f;
+static float osfBuf[OSF_LEN];
+static int osfWriteIdx = 0;
+static int osfCount = 0;
+static int osfFramesSinceCalc = 0;
+static float bpmLastCand = 120.0f;
+static int bpmCandVotes = 0;
 static bool bpmInitialLocked = false;
 
-void reset_beat_tracking(bool resetTag) {
+void reset_bpm_stuff(bool resetTag) {
     beatQueueHead = 0;
     beatQueueTail = 0;
     beatLpBass = 0.0f;
@@ -37,31 +49,25 @@ void reset_beat_tracking(bool resetTag) {
     if (resetTag) hasTrackBpmTag = false;
 }
 
-static float sample_acf_interp(const float* acf, int maxLag, float lag) {
+static float sample_acf_lerp(const float* acf, int maxLag, float lag) {
     int iLag = (int)lag;
-    float frac = lag - (float)iLag;
     if (iLag < 1 || iLag + 1 > maxLag) return 0.0f;
+    float frac = lag - (float)iLag;
     return acf[iLag] * (1.0f - frac) + acf[iLag + 1] * frac;
 }
 
-static float eval_bpm_comb(const float* acf, int maxLag, float envRate, float bpm) {
+static float score_bpm_comb(const float* acf, int maxLag, float envRate, float bpm) {
+    static const float harmWeights[4] = { 1.0f, 0.65f, 0.40f, 0.25f };
     float lag = envRate * 60.0f / bpm;
     if (lag < 4.0f || lag >= (float)maxLag) return -1.0f;
 
-    float wSum = 1.0f;
-    float score = sample_acf_interp(acf, maxLag, lag);
-
-    if (lag * 2.0f <= (float)(maxLag - 1)) {
-        score += 0.65f * sample_acf_interp(acf, maxLag, lag * 2.0f);
-        wSum += 0.65f;
-    }
-    if (lag * 3.0f <= (float)(maxLag - 1)) {
-        score += 0.40f * sample_acf_interp(acf, maxLag, lag * 3.0f);
-        wSum += 0.40f;
-    }
-    if (lag * 4.0f <= (float)(maxLag - 1)) {
-        score += 0.25f * sample_acf_interp(acf, maxLag, lag * 4.0f);
-        wSum += 0.25f;
+    float wSum = 0.0f;
+    float score = 0.0f;
+    for (int h = 0; h < 4; h++) {
+        float hl = lag * (float)(h + 1);
+        if (h > 0 && hl > (float)(maxLag - 1)) break;
+        score += harmWeights[h] * sample_acf_lerp(acf, maxLag, hl);
+        wSum += harmWeights[h];
     }
 
     score /= wSum;
@@ -109,9 +115,7 @@ static void guess_bpm_magic(float envRate) {
     for (int lag = 1; lag <= maxLag; lag++) {
         int count = n - lag;
         float s = 0.0f;
-        for (int i = 0; i < count; i++) {
-            s += env[i] * env[i + lag];
-        }
+        for (int i = 0; i < count; i++) s += env[i] * env[i + lag];
         acf[lag] = s / ((float)count * varPerSample);
     }
 
@@ -121,8 +125,7 @@ static void guess_bpm_magic(float envRate) {
     float bestScore = -1.0f;
 
     for (int k = 0; k < numSteps; k++) {
-        float bpm = 60.0f + (float)k * 0.5f;
-        float sc = eval_bpm_comb(acf, maxLag, envRate, bpm);
+        float sc = score_bpm_comb(acf, maxLag, envRate, 60.0f + (float)k * 0.5f);
         scores[k] = sc;
         if (sc > bestScore) {
             bestScore = sc;
@@ -134,30 +137,20 @@ static void guess_bpm_magic(float envRate) {
 
     float refinedBpm = 60.0f + (float)bestIdx * 0.5f;
     if (bestIdx > 0 && bestIdx + 1 < numSteps) {
-        float y0 = scores[bestIdx - 1];
-        float y1 = scores[bestIdx];
-        float y2 = scores[bestIdx + 1];
+        float y0 = scores[bestIdx - 1], y1 = scores[bestIdx], y2 = scores[bestIdx + 1];
         float denom = (y0 - 2.0f * y1 + y2);
         if (fabsf(denom) > 1e-6f) {
             float delta = 0.5f * (y0 - y2) / denom;
-            if (delta > -0.5f && delta < 0.5f) {
-                refinedBpm += delta * 0.5f;
-            }
+            if (delta > -0.5f && delta < 0.5f) refinedBpm += delta * 0.5f;
         }
     }
 
     if (refinedBpm < 92.0f && refinedBpm * 2.0f <= 190.0f) {
-        float dblScore = eval_bpm_comb(acf, maxLag, envRate, refinedBpm * 2.0f);
-        if (dblScore >= bestScore * 0.92f) {
-            refinedBpm *= 2.0f;
-            bestScore = dblScore;
-        }
+        float dblScore = score_bpm_comb(acf, maxLag, envRate, refinedBpm * 2.0f);
+        if (dblScore >= bestScore * 0.92f) { refinedBpm *= 2.0f; bestScore = dblScore; }
     } else if (refinedBpm > 168.0f && refinedBpm * 0.5f >= 72.0f) {
-        float halfScore = eval_bpm_comb(acf, maxLag, envRate, refinedBpm * 0.5f);
-        if (halfScore >= bestScore * 0.92f) {
-            refinedBpm *= 0.5f;
-            bestScore = halfScore;
-        }
+        float halfScore = score_bpm_comb(acf, maxLag, envRate, refinedBpm * 0.5f);
+        if (halfScore >= bestScore * 0.92f) { refinedBpm *= 0.5f; bestScore = halfScore; }
     }
 
     if (fabsf(refinedBpm - bpmLastCand) < 3.0f) {
@@ -179,8 +172,7 @@ static void guess_bpm_magic(float envRate) {
         } else {
             bool isOctaveFlip = (fabsf(refinedBpm - detectedBPM * 2.0f) < 6.0f ||
                                  fabsf(refinedBpm * 2.0f - detectedBPM) < 6.0f);
-            int neededVotes = isOctaveFlip ? 4 : 3;
-            if (bpmCandVotes >= neededVotes) {
+            if (bpmCandVotes >= (isOctaveFlip ? 4 : 3)) {
                 detectedBPM = detectedBPM * 0.45f + refinedBpm * 0.55f;
                 bpmCandVotes = 1;
             }
@@ -206,9 +198,7 @@ void do_the_bpm_thingy(const int16_t* pcm, int frames) {
         int count = frames - offset;
         if (count > subWin) count = subWin;
 
-        float sumBass = 0.0f;
-        float sumMid = 0.0f;
-        float sumHigh = 0.0f;
+        float sumBass = 0.0f, sumMid = 0.0f, sumHigh = 0.0f;
         for (int i = 0; i < count; i++) {
             int idx = (offset + i) * 2;
             float mono = ((float)pcm[idx] + (float)pcm[idx + 1]) * (0.5f / 32768.0f);
@@ -253,10 +243,8 @@ void do_the_bpm_thingy(const int16_t* pcm, int frames) {
         if (thresh < 0.06f) thresh = 0.06f;
 
         float frameTime = (float)((double)(samplesFed + (uint64_t)offset) / (double)currentSampleRate);
-        float totalRms = rmsBass + rmsMid + rmsHigh;
-
         if (beatFluxPrev >= beatFluxPrev2 && beatFluxPrev >= flux &&
-            beatFluxPrev > thresh && totalRms > 0.004f && beatFluxPrevTime >= 0.0f &&
+            beatFluxPrev > thresh && (rmsBass + rmsMid + rmsHigh) > 0.004f && beatFluxPrevTime >= 0.0f &&
             (lastDetectedBeatTime < 0.0f || (beatFluxPrevTime - lastDetectedBeatTime) >= minGap)) {
             lastDetectedBeatTime = beatFluxPrevTime;
             int nextTail = (beatQueueTail + 1) % MAX_PENDING_BEATS;
@@ -279,4 +267,3 @@ void do_the_bpm_thingy(const int16_t* pcm, int frames) {
 
     samplesFed += (uint64_t)frames;
 }
-

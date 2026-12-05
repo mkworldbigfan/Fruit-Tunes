@@ -6,10 +6,9 @@ ifeq ($(strip $(DEVKITARM)),)
 $(error "Please set DEVKITARM in your environment. export DEVKITARM=<path to>devkitARM")
 endif
 
-TOPDIR ?= $(CURDIR)
 include $(DEVKITARM)/3ds_rules
 
-TARGET          := mycool3dsmp
+TARGET          := frtn
 BUILD           := build
 SOURCES         := source third_party/faad2/libfaad
 DATA            := data
@@ -18,8 +17,8 @@ GRAPHICS        := gfx
 GFXBUILD        := $(BUILD)
 ROMFS           := romfs
 
-APP_TITLE       := My Cool 3DS Music Player!
-APP_DESCRIPTION := MCMP!
+APP_TITLE       := Fruit-Tunes!
+APP_DESCRIPTION := FRTN
 APP_AUTHOR      := harina
 ICON            := meta/icon.png
 
@@ -41,18 +40,17 @@ LIBS    := -lcitro2d -lcitro3d -lctru -lopusfile -lopus -lvorbisidec -logg -lm
 LIBDIRS := $(PORTLIBS) $(CTRULIB)
 
 
-ifneq ($(BUILD),$(notdir $(CURDIR)))
+ifneq ($(IN_BUILD),1)
 
 
-export OUTPUT   := $(CURDIR)/$(TARGET)
-export TOPDIR   := $(CURDIR)
-export APP_ICON := $(TOPDIR)/$(ICON)
+export OUTPUT   := $(TARGET)
+export APP_ICON := ../$(ICON)
 
-export VPATH    := $(foreach dir,$(SOURCES),$(CURDIR)/$(dir)) \
-                   $(foreach dir,$(GRAPHICS),$(CURDIR)/$(dir)) \
-                   $(foreach dir,$(DATA),$(CURDIR)/$(dir))
+export VPATH    := $(foreach dir,$(SOURCES),../$(dir)) \
+                   $(foreach dir,$(GRAPHICS),../$(dir)) \
+                   $(foreach dir,$(DATA),../$(dir))
 
-export DEPSDIR  := $(CURDIR)/$(BUILD)
+export DEPSDIR  := .
 
 CFILES          := $(foreach dir,$(SOURCES),$(notdir $(wildcard $(dir)/*.c)))
 CPPFILES        := $(foreach dir,$(SOURCES),$(notdir $(wildcard $(dir)/*.cpp)))
@@ -67,53 +65,50 @@ endif
 export OFILES_SOURCES := $(CPPFILES:.cpp=.o) $(CFILES:.c=.o) $(SFILES:.s=.o)
 export OFILES := $(OFILES_SOURCES)
 
-export INCLUDE  := $(foreach dir,$(INCLUDES),-I$(CURDIR)/$(dir)) \
+export INCLUDE  := $(foreach dir,$(INCLUDES),-I../$(dir)) \
                    $(foreach dir,$(LIBDIRS),-I$(dir)/include) \
-                   -I$(CURDIR)/$(BUILD)
+                   -I.
 
 export LIBPATHS := $(foreach dir,$(LIBDIRS),-L$(dir)/lib)
 
 export _3DSXDEPS := $(if $(NO_SMDH),,$(OUTPUT).smdh)
 
 ifeq ($(strip $(NO_SMDH)),)
-    export _3DSXFLAGS += --smdh=$(CURDIR)/$(TARGET).smdh
+    export _3DSXFLAGS += --smdh=$(TARGET).smdh
 endif
 
 ifneq ($(ROMFS),)
-    export _3DSXFLAGS += --romfs=$(CURDIR)/$(ROMFS)
+    export _3DSXFLAGS += --romfs=../$(ROMFS)
 endif
 
 .PHONY: all clean cia
 
-all: $(BUILD) $(DEPSDIR)
-	@$(MAKE) --no-print-directory -C $(BUILD) -f $(CURDIR)/Makefile
+all: $(BUILD)
+	@$(MAKE) --no-print-directory IN_BUILD=1 -C $(BUILD) -f ../Makefile
+	@cp -f "$(BUILD)/$(TARGET).3dsx" "$(TARGET).3dsx"
+	@rm -f "$(TARGET).elf" "$(TARGET).smdh"
 	
 cia:
-	@test -f $(TOPDIR)/$(ICON) || { echo "ERR: missing $(ICON) (48x48 PNG)"; exit 1; }
-	@test -f $(TOPDIR)/meta/sound.wav || { echo "ERR: missing meta/sound.wav (16-bit PCM WAV, max 3s)"; exit 1; }
-	@test -f $(TOPDIR)/meta/app.rsf || { echo "ERR: missing meta/app.rsf"; exit 1; }
-	@rm -f $(OUTPUT).smdh $(BUILD)/banner.bin
+	@test -f "$(ICON)" || { echo "ERR: missing $(ICON) (48x48 PNG)"; exit 1; }
+	@test -f "meta/sound.wav" || { echo "ERR: missing meta/sound.wav (16-bit PCM WAV, max 3s)"; exit 1; }
+	@test -f "meta/app.rsf" || { echo "ERR: missing meta/app.rsf"; exit 1; }
+	@rm -f "$(BUILD)/$(TARGET).smdh" "$(BUILD)/banner.bin"
 	@$(MAKE) --no-print-directory all
-	@if [ -f $(TOPDIR)/meta/banner.cgfx ]; then \
-		bannertool makebanner -cgfx $(TOPDIR)/meta/banner.cgfx -a $(TOPDIR)/meta/sound.wav -o $(BUILD)/banner.bin; \
+	@if [ -f "meta/banner.cgfx" ]; then \
+		bannertool makebanner -ci "meta/banner.cgfx" -a "meta/sound.wav" -o "$(BUILD)/banner.bin"; \
 	else \
-		bannertool makebanner -i $(TOPDIR)/meta/logo.png -a $(TOPDIR)/meta/sound.wav -o $(BUILD)/banner.bin; \
+		bannertool makebanner -i "meta/logo.png" -a "meta/sound.wav" -o "$(BUILD)/banner.bin"; \
 	fi
-	@test -f $(BUILD)/banner.bin || { echo "ERROR: bannertool failed to generate banner.bin"; exit 1; }
-	@makerom -f cia -o $(TOPDIR)/$(TARGET).cia -elf $(TOPDIR)/$(TARGET).elf -rsf $(TOPDIR)/meta/app.rsf -icon $(TOPDIR)/$(TARGET).smdh -banner $(BUILD)/banner.bin
-	@echo built ... $(TARGET).cia
+	@test -f "$(BUILD)/banner.bin" || { echo "ERR: bannertool failed to generate banner.bin"; exit 1; }
+	@makerom -f cia -o "$(TARGET).cia" -elf "$(BUILD)/$(TARGET).elf" -rsf "meta/app.rsf" -icon "$(BUILD)/$(TARGET).smdh" -banner "$(BUILD)/banner.bin"
+	@echo maked ,,, $(TARGET).cia
 
 $(BUILD):
 	@mkdir -p $@
 
-ifneq ($(DEPSDIR),$(BUILD))
-$(DEPSDIR):
-	@mkdir -p $@
-endif
-
 clean:
 	@echo cleaning build shit...
-	@rm -rf $(BUILD) $(TARGET).3dsx $(TARGET).cia $(OUTPUT).smdh $(TARGET).elf
+	@rm -rf "$(BUILD)" "$(TARGET).3dsx" "$(TARGET).cia" "$(TARGET).smdh" "$(TARGET).elf"
 
 else
 
