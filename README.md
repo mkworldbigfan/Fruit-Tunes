@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="meta/logo.png" alt="FruitTunes" width="256">
+  <img src="meta/logo.png" alt="FruitTunes" width="456">
 </p>
 
 <h1 align="center">Fruit-Tunes for Nintendo 3DS! (yeah, like smash)</h1>
@@ -9,6 +9,9 @@
 </p>
 
 ---
+### PC Mirror 
+
+https://github.com/mkworldbigfan/FruitTunes-PC/
 
 ## What is this silly rhing,,,?
 
