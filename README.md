@@ -21,7 +21,7 @@ oh, it can also pair with the pc ver. of Fruit-Tunes over ur wifi to share playb
 
 ## Features!!
 
-- play **MP3**, **WAV**, **FLAC**, **OGG Vorbis**, **Opus**, **M4A/MP4**, aaaand **AAC**
+- play **MP3**, **WAV**, **FLAC**, **OGG Vorbis**, **Opus**, **M4A**, aaaand **AAC**
 - volume boost!
 - show timed `.lrc` lyrics downloaded from the big internet !!
 - browse your music folder for ur songs!
